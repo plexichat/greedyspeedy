@@ -42,7 +42,7 @@ static int order_cmp_ctx(const void *a, const void *b) {
     return order_cmp_full(a, b, g_sort_dict);
 }
 
-/* 4-pass 16-bit LSD radix sort matching the Rust radix builder. */
+/* 4-pass 16-bit LSD radix sort for state ordering. */
 static int radix_sort_order(order_ent *order, size_t on, const gs_dict *d) {
     if (on <= 1) return GS_OK;
     order_ent *buf = (order_ent *)malloc(sizeof(order_ent) * on);
