@@ -3,7 +3,9 @@
 `greedyspeedy` is a self-contained C11 library for BPE tokenisation, greedy
 detokenisation, packed token streams, BPE training, and dictionary evaluation.
 It has no third-party dependencies and works with dictionaries held in memory or
-loaded from the `GSDC` binary format.
+loaded from the `GSDC` binary format. It is designed to support tokdz's
+tokenised format. Token ids are 16-bit, so dictionaries are limited by design
+to vocabularies of at most 65535 tokens (`GS_MAX_VOCAB`).
 
 ## Features
 
