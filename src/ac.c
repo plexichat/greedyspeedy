@@ -671,6 +671,27 @@ GS_ALWAYS_INLINE size_t lane_step_fast(gs_lane *l, const uint64_t *GS_RESTRICT c
     size_t i_hit = l->i + 1u;
     size_t base_hit = (size_t)((c >> 17) & 0x7fffffull);
     uint64_t cand = ((uint64_t)i_hit << 16) | (c & 0xffffull);
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__ILP32__)
+    /* Keep the three miss selections on a single flags dependency. GCC
+     * otherwise emits unpredictable branches for equivalent ternaries. */
+    uint64_t best = l->best;
+    size_t miss = token_end + 1;
+    uint64_t fallback = (miss << 16) | (uint16_t)r;
+    uint64_t parent = c >> 40;
+    __asm__("test {$65536, %[cell]|%[cell], 65536}\n\t"
+            "cmovnz {%[cand], %[best]|%[best], %[cand]}\n\t"
+            "cmp {%[parent], %[base]|%[base], %[parent]}\n\t"
+            "cmovne {%[root], %[cell]|%[cell], %[root]}\n\t"
+            "cmovne {%[miss], %[pos]|%[pos], %[miss]}\n\t"
+            "cmovne {%[fallback], %[best]|%[best], %[fallback]}"
+            : [cell] "+&r"(c), [pos] "+&r"(i_hit), [best] "+&r"(best)
+            : [cand] "r"(cand), [parent] "r"(parent), [base] "r"(l->base),
+              [root] "r"(r), [miss] "r"(miss), [fallback] "r"(fallback)
+            : "cc");
+    l->i = i_hit;
+    l->base = (c >> 17) & 0x7fffffull;
+    l->best = best;
+#else
     uint64_t term = 0ull - (uint64_t)((c & 0x10000ull) != 0);
     uint64_t best_hit = (l->best & ~term) | (cand & term);
 
@@ -682,6 +703,7 @@ GS_ALWAYS_INLINE size_t lane_step_fast(gs_lane *l, const uint64_t *GS_RESTRICT c
     l->i = (size_t)(((uint64_t)i_hit & m) | ((uint64_t)i_miss & ~m));
     l->base = (size_t)(((uint64_t)base_hit & m) | ((uint64_t)base_miss & ~m));
     l->best = (best_hit & m) | (best_miss & ~m);
+#endif
     return (size_t)(!hit);
 }
 
@@ -784,33 +806,15 @@ static uint16_t *lane_scratch_get(size_t need) {
     return g_lane_scratch;
 }
 
-static GS_NOINLINE int greedy_lane_tokenise(const gs_ac *ac, const uint8_t *input, size_t len,
-                                uint16_t *out, size_t *out_n) {
-    if (!ac->lane_cell || !ac->lane_tok_len || len < LANE_MIN_INPUT)
-        return 0;
-    size_t split1 = len / LANES;
-    size_t stop1 = (len > LANE_TAIL) ? (len - LANE_TAIL) : 0;
-    if (stop1 <= split1) return 0;
-
-    uint16_t *out1 = lane_scratch_get(len - split1);
-    if (!out1) return 0;
-
-    gs_lane l0, l1;
-    uint16_t *w0_end = NULL, *w1_end = NULL;
-    lane_interleave(ac->lane_cell, input, len,
-                    out, out1, &l0, &l1, &w0_end, &w1_end);
-
-    size_t dst_idx = (size_t)(w0_end - out);
-    size_t w1n = (size_t)(w1_end - out1);
-
+static void join_tokens(const gs_ac *ac, const uint8_t *input, size_t len,
+                        uint16_t *out, size_t *out_n, size_t dst_idx, size_t pos,
+                        const uint16_t *out1, size_t w1n, size_t q) {
     /* Merge lane 1 into lane 0 output, aligning via lane_tok_len. */
     const uint8_t *tok_len = ac->lane_tok_len;
     const uint64_t *cells = ac->lane_cell;
-    size_t pos = lane_pos(&l0);
-    size_t lane_end = lane_pos(&l1);
-    size_t q = split1;
+
     size_t idx = 0;
-    while (pos <= lane_end) {
+    while (pos <= len) {
         while (q < pos) {
             if (idx >= w1n) goto done;
             q += tok_len[out1[idx++]];
@@ -832,8 +836,77 @@ static GS_NOINLINE int greedy_lane_tokenise(const gs_ac *ac, const uint8_t *inpu
     }
 done:
     *out_n = dst_idx;
+}
+
+static GS_NOINLINE int greedy_lane_tokenise(const gs_ac *ac, const uint8_t *input, size_t len,
+                                uint16_t *out, size_t *out_n) {
+    if (!ac->lane_cell || !ac->lane_tok_len || len < LANE_MIN_INPUT)
+        return 0;
+    size_t split1 = len / LANES;
+    size_t stop1 = (len > LANE_TAIL) ? (len - LANE_TAIL) : 0;
+    if (stop1 <= split1) return 0;
+
+    uint16_t *out1 = lane_scratch_get(len - split1);
+    if (!out1) return 0;
+
+    gs_lane l0, l1;
+    uint16_t *w0_end = NULL, *w1_end = NULL;
+    lane_interleave(ac->lane_cell, input, len,
+                    out, out1, &l0, &l1, &w0_end, &w1_end);
+
+    size_t dst_idx = (size_t)(w0_end - out);
+    size_t w1n = (size_t)(w1_end - out1);
+
+    join_tokens(ac, input, len, out, out_n, dst_idx, lane_pos(&l0), out1, w1n, split1);
     return 1;
 }
+
+#ifdef GS_PARALLEL_GREEDY
+#include <pthread.h>
+typedef struct {
+    const gs_ac *ac;
+    const uint8_t *input;
+    size_t len;
+    uint16_t *out;
+    size_t count;
+    int ok;
+} lane_job;
+
+static void *run_lane_job(void *arg) {
+    lane_job *job = (lane_job *)arg;
+    job->ok = greedy_lane_tokenise(job->ac, job->input, job->len, job->out, &job->count);
+    free(g_lane_scratch);
+    g_lane_scratch = NULL;
+    g_lane_scratch_cap = 0;
+    return NULL;
+}
+
+static int parallel_greedy(const gs_ac *ac, const uint8_t *input, size_t len,
+                           uint16_t *out, size_t *out_n) {
+    size_t split = len / 2;
+    uint16_t *tmp = (uint16_t *)malloc((len - split) * sizeof(uint16_t));
+    if (!tmp) return 0;
+    lane_job job = {ac, input + split, len - split, tmp, 0, 0};
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, run_lane_job, &job)) {
+        free(tmp);
+        return 0;
+    }
+    size_t n = 0, pos = split;
+    int ok = greedy_lane_tokenise(ac, input, split, out, &n);
+    pthread_join(worker, NULL);
+    if (ok && job.ok) {
+        /* Revisit every start that could have matched across the cut. */
+        while (n && split - pos < LANE_MAX_TOKEN_LEN)
+            pos -= ac->lane_tok_len[gs_rd16((const uint8_t *)(out + --n))];
+        join_tokens(ac, input, len, out, out_n, n, pos, tmp, job.count, split);
+    }
+    free(tmp);
+    return ok && job.ok;
+
+}
+
+#endif
 
 /* ---------------- sparse dense-hot greedy walker ---------------- */
 
@@ -1048,6 +1121,9 @@ static GS_NOINLINE void sparse_greedy_tokenise(const gs_ac *GS_RESTRICT ac,
 
 static void greedy_tokenise(const gs_ac *ac, const uint8_t *input, size_t len,
                             uint16_t *out, size_t *out_n) {
+#ifdef GS_PARALLEL_GREEDY
+    if (len >= 262144 && ac->lane_cell && parallel_greedy(ac, input, len, out, out_n)) return;
+#endif
     if (greedy_lane_tokenise(ac, input, len, out, out_n)) return;
     sparse_greedy_tokenise(ac, input, len, out, out_n);
 }
