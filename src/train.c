@@ -12,6 +12,9 @@
 #else
 #  include <pthread.h>
 #  include <unistd.h>
+#  if defined(__APPLE__)
+#    include <sys/sysctl.h>
+#  endif
 #endif
 
 #define GS_COUNT_BLOCK (4u << 20)
@@ -76,6 +79,11 @@ static int gs_hw_threads(void) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     return si.dwNumberOfProcessors > 0 ? (int)si.dwNumberOfProcessors : 1;
+#elif defined(__APPLE__)
+    int ncpu = 0;
+    size_t sz = sizeof(ncpu);
+    if (sysctlbyname("hw.ncpu", &ncpu, &sz, NULL, 0) == 0 && ncpu > 0) return ncpu;
+    return 1;
 #else
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (int)n : 1;
