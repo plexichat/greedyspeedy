@@ -32,12 +32,14 @@ typedef struct {
 static DWORD WINAPI gs_work_tramp(LPVOID p) {
     gs_work *w = (gs_work *)p;
     w->run(w->arg);
+    gs_lane_scratch_cleanup();
     return 0;
 }
 #else
 static void *gs_work_tramp(void *p) {
     gs_work *w = (gs_work *)p;
     w->run(w->arg);
+    gs_lane_scratch_cleanup();
     return NULL;
 }
 #endif

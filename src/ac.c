@@ -852,6 +852,12 @@ static uint16_t *lane_scratch_get(size_t need) {
     return g_lane_scratch;
 }
 
+void gs_lane_scratch_cleanup(void) {
+    free(g_lane_scratch);
+    g_lane_scratch = NULL;
+    g_lane_scratch_cap = 0;
+}
+
 static int lane_count_for(size_t n) {
     if (n >= (size_t)GS_LANES6_MIN_INPUT) return 6;
     return n >= 160u ? 4 : 2;

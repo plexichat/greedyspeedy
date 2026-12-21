@@ -170,6 +170,9 @@ int gs_has_avx2(void);
 int gs_has_bmi2(void);
 int gs_has_ssse3(void);
 
+/* Release the calling thread's cached lane scratch buffer. */
+void gs_lane_scratch_cleanup(void);
+
 /* CPU cache topology & default hot-state count */
 int64_t gs_l2_cache_bytes(void);
 int64_t gs_l3_cache_bytes(void);
