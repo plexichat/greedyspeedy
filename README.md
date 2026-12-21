@@ -14,12 +14,15 @@ to vocabularies of at most 65535 tokens (`GS_MAX_VOCAB`).
   double-array trie for cold states, and a compact sparse fallback.
 - Alternative token-cover strategies: backtracking, minimal-token,
   frequency-weighted, context-weighted, and beam search.
-- AVX2 and scalar detokenisation kernels selected at run time. Each token has a
-  16-byte decode slot; eight tokens are decoded per batch. The slot table is
+- Compact slot-table detokenisation. Each token has an 8-byte decode slot: seven
+  text bytes and a length byte; an 8-byte high table holds text bytes 7..14 for
+  tokens of length 8..15. Four tokens are decoded per batch. The slot table is
   padded to all 65536 u16 token ids, with unused slots marked by length 255, so
-  the fast loop needs no bounds check and invalid ids fall into the checked
-  tail. A loaded dictionary allocates a 1 MiB slot table; ranked dictionaries
-  also build a 1.125 MiB rank-slot cache lazily.
+  the fast loop needs no bounds check and invalid ids or tokens longer than 15
+  fall into the checked tail. The slot-table kernel is scalar; the x86-64
+  passthrough path uses AVX2 when available. A loaded dictionary allocates a
+  1 MiB slot table; ranked dictionaries also build a 1.125 MiB rank-slot cache
+  lazily.
 - Packed token stream modes: auto, byte, full (u16 little-endian), delta,
   bitpack, and ranked.
 - In-memory dictionary construction from token arrays or merge tables, plus
@@ -78,8 +81,9 @@ With Clang:
 make clean && make CC=clang && ./test_gs
 ```
 
-The Makefile adds `.exe` on Windows. On x86-64, the detokeniser uses AVX2 when
-the CPU supports it and falls back to the scalar loop otherwise.
+The Makefile adds `.exe` on Windows. On x86-64, passthrough byte extraction and
+SIMD max scans use AVX2 when the CPU supports it and fall back to scalar code
+otherwise. The slot-table detokeniser uses a scalar loop.
 
 ## Command-line tool
 
@@ -256,7 +260,8 @@ the fastest block. Each table value is the best block over 16 pinned runs.
 is better). Absolute MB/s depends on the CPU clock; cycles/byte does not. Token
 counts, decoded bytes, and packed mode bytes were checked in every run. The
 greedy encode table and detokenisation table predate the multi-lane walker
-and padded-slot decode loop, respectively, and were not remeasured.
+and the current slot-table decode kernel, respectively, and were not
+remeasured.
 
 The harness is in the repository. `bench/gs_mbs.c` is the single-thread
 benchmark; it prints the fastest of four timed blocks for encode, packed

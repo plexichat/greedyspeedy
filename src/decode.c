@@ -28,17 +28,21 @@ static const gs_rank_slots *get_rank_slots(const gs_dict *d) {
             if ((size_t)inv[r] < vocab) rank_count = r + 1u;
         }
         /* Padded to every u16 rank: unused ranks carry length 255. */
-        size_t slot_bytes = (size_t)65536u * 16u;
+        size_t slot_bytes = GS_SLOT_TABLE_BYTES;
         uint8_t *blob = (uint8_t *)calloc(slot_bytes + (size_t)65536u * 2u, 1);
         rs = (gs_rank_slots *)malloc(sizeof(gs_rank_slots));
         if (!blob || !rs) { free(blob); free(rs); rs = NULL; }
         else {
-            for (size_t r = 0; r < 65536u; r++) blob[r * 16u + 15u] = 255u;
+            for (size_t r = 0; r < 65536u; r++) blob[r * GS_SLOT_BYTES + 7u] = 255u;
             for (size_t r = 0; r < rank_count; r++) {
                 uint16_t id = inv[r];
                 gs_wr16(blob + slot_bytes + r * 2u, id);
                 if ((size_t)id < vocab) {
-                    memcpy(blob + r * 16u, d->slot_table + (size_t)id * 16u, 16u);
+                    memcpy(blob + r * GS_SLOT_BYTES,
+                           d->slot_table + (size_t)id * GS_SLOT_BYTES, GS_SLOT_BYTES);
+                    memcpy(blob + GS_SLOT_HI_OFF + r * GS_SLOT_BYTES,
+                           d->slot_table + GS_SLOT_HI_OFF + (size_t)id * GS_SLOT_BYTES,
+                           GS_SLOT_BYTES);
                 }
             }
             rs->blob = blob;
@@ -239,12 +243,12 @@ static int decode_full_loop_checked(const gs_dict *d, const uint8_t *tid_ptr,
     return GS_OK;
 }
 
-/* ---------------- 8-token slot-table decode loop ---------------- */
+/* ---------------- 4-token slot-table decode loop ---------------- */
 
-/* Cold path shared by the scalar and AVX2 batch loops: handles the final
- * < 8 tokens, escapes (length byte 255), and batch fall-through on a bound
- * failure.  Advances *ip and *posp until 8 tokens are consumed, a token is
- * out of range, an escape is decoded, or the end is reached. */
+/* Cold path for the batch loop: handles the final tokens, lengths 8..15 via
+ * the high slot table, escapes (length byte 255), and batch fall-through on a
+ * bound failure.  Advances *ip and *posp until up to 8 tokens are consumed, a
+ * token is out of range, an error occurs, or the end is reached. */
 static GS_NOINLINE int decode_slots_tail(const uint8_t *GS_RESTRICT slots,
                                          const uint8_t *GS_RESTRICT raw_ids, size_t rank_count,
                                          const gs_dict *GS_RESTRICT d,
@@ -284,15 +288,23 @@ static GS_NOINLINE int decode_slots_tail(const uint8_t *GS_RESTRICT slots,
                 break;
             }
         }
-        const uint8_t *sp = slots + id * 16u;
-        size_t len = sp[15];
-        if (len == 255u) {
-            r = copy_escape_token(descs, inline4, data, dlen, tid, out_ptr, &pos, limit);
+        size_t len = slots[(size_t)id * GS_SLOT_BYTES + 7u];
+        if (len > 7u) {
+            if (len == 255u) {
+                r = copy_escape_token(descs, inline4, data, dlen, tid, out_ptr, &pos, limit);
+                i++;
+                if (r != GS_OK) break;
+                continue;
+            }
+            uint64_t q = gs_rd64(slots + (size_t)id * GS_SLOT_BYTES);
+            uint64_t h = gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)id * GS_SLOT_BYTES);
+            gs_wr64(out_ptr + pos, (q & 0x00FFFFFFFFFFFFFFULL) | ((h & 0xFFu) << 56));
+            if (len > 8u) gs_wr64(out_ptr + pos + 8u, h >> 8);
+            pos += len;
             i++;
-            break;
+            continue;
         }
-        gs_wr64(out_ptr + pos, gs_rd64(sp));
-        if (len > 8u) gs_wr64(out_ptr + pos + 8u, gs_rd64(sp + 8u));
+        gs_wr64(out_ptr + pos, gs_rd64(slots + (size_t)id * GS_SLOT_BYTES));
         pos += len;
         i++;
     }
@@ -301,186 +313,91 @@ static GS_NOINLINE int decode_slots_tail(const uint8_t *GS_RESTRICT slots,
     return r;
 }
 
-/* Decodes 8 tokens per batch from padded 16-byte slot entries.  `slots` is
- * indexed either by raw token id (raw_ids == NULL) or by rank; every u16
- * index is valid.  Unused slots carry length 255, so invalid ids and long
- * tokens fall into the checked tail.  Stores write up to 16 bytes with
+/* Decodes 4 tokens per batch from padded decode slots.  `slots` is indexed
+ * either by raw token id (raw_ids == NULL) or by rank; every u16 index is
+ * valid.  Byte 7 of each slot is the token length; lengths 0..7 use the low
+ * slot table, lengths 8..15 also use the high table, and invalid ids or
+ * longer tokens fall into the checked tail.  Stores write 8 bytes with
  * overlap; callers guarantee 16 bytes of tail headroom. */
 static int decode_slots_scalar_loop(const uint8_t *GS_RESTRICT slots,
                                     const uint8_t *GS_RESTRICT raw_ids, size_t rank_count,
                                     const gs_dict *GS_RESTRICT d,
                                     const uint8_t *GS_RESTRICT tid_ptr, size_t num_tokens,
                                     uint8_t *GS_RESTRICT out_ptr, size_t limit) {
+    const uint8_t *hi = slots + GS_SLOT_HI_OFF;
     (void)raw_ids; (void)rank_count; (void)d;
-    size_t pos = 0;
-    size_t i = 0;
-    for (;;) {
-        while (i + 8u <= num_tokens) {
-            size_t id0 = gs_rd16(tid_ptr + (i + 0u) * 2u);
-            size_t id1 = gs_rd16(tid_ptr + (i + 1u) * 2u);
-            size_t id2 = gs_rd16(tid_ptr + (i + 2u) * 2u);
-            size_t id3 = gs_rd16(tid_ptr + (i + 3u) * 2u);
-            size_t id4 = gs_rd16(tid_ptr + (i + 4u) * 2u);
-            size_t id5 = gs_rd16(tid_ptr + (i + 5u) * 2u);
-            size_t id6 = gs_rd16(tid_ptr + (i + 6u) * 2u);
-            size_t id7 = gs_rd16(tid_ptr + (i + 7u) * 2u);
-
-            const uint8_t *s0 = slots + id0 * 16u;
-            const uint8_t *s1 = slots + id1 * 16u;
-            const uint8_t *s2 = slots + id2 * 16u;
-            const uint8_t *s3 = slots + id3 * 16u;
-            const uint8_t *s4 = slots + id4 * 16u;
-            const uint8_t *s5 = slots + id5 * 16u;
-            const uint8_t *s6 = slots + id6 * 16u;
-            const uint8_t *s7 = slots + id7 * 16u;
-
-            size_t l0 = s0[15];
-            size_t l1 = s1[15];
-            size_t l2 = s2[15];
-            size_t l3 = s3[15];
-            size_t l4 = s4[15];
-            size_t l5 = s5[15];
-            size_t l6 = s6[15];
-            size_t l7 = s7[15];
-
-            size_t lens_or = l0 | l1 | l2 | l3 | l4 | l5 | l6 | l7;
-            size_t l01 = l0 + l1, l23 = l2 + l3, l45 = l4 + l5, l67 = l6 + l7;
-            size_t l03 = l01 + l23, l47 = l45 + l67;
-            size_t sum = l03 + l47;
-            if (GS_LIKELY(lens_or <= 15u && pos + sum <= limit)) {
-                uint8_t *p = out_ptr + pos;
-                size_t o1 = l0, o2 = l01, o3 = l01 + l2, o4 = l03,
-                       o5 = l03 + l4, o6 = l03 + l45, o7 = l03 + l45 + l6;
-                if (lens_or <= 8u) {
-                    gs_wr64(p + 0, gs_rd64(s0));
-                    gs_wr64(p + o1, gs_rd64(s1));
-                    gs_wr64(p + o2, gs_rd64(s2));
-                    gs_wr64(p + o3, gs_rd64(s3));
-                    gs_wr64(p + o4, gs_rd64(s4));
-                    gs_wr64(p + o5, gs_rd64(s5));
-                    gs_wr64(p + o6, gs_rd64(s6));
-                    gs_wr64(p + o7, gs_rd64(s7));
-                } else {
-                    gs_wr64(p + 0, gs_rd64(s0)); gs_wr64(p + 8u, gs_rd64(s0 + 8u));
-                    gs_wr64(p + o1, gs_rd64(s1)); gs_wr64(p + o1 + 8u, gs_rd64(s1 + 8u));
-                    gs_wr64(p + o2, gs_rd64(s2)); gs_wr64(p + o2 + 8u, gs_rd64(s2 + 8u));
-                    gs_wr64(p + o3, gs_rd64(s3)); gs_wr64(p + o3 + 8u, gs_rd64(s3 + 8u));
-                    gs_wr64(p + o4, gs_rd64(s4)); gs_wr64(p + o4 + 8u, gs_rd64(s4 + 8u));
-                    gs_wr64(p + o5, gs_rd64(s5)); gs_wr64(p + o5 + 8u, gs_rd64(s5 + 8u));
-                    gs_wr64(p + o6, gs_rd64(s6)); gs_wr64(p + o6 + 8u, gs_rd64(s6 + 8u));
-                    gs_wr64(p + o7, gs_rd64(s7)); gs_wr64(p + o7 + 8u, gs_rd64(s7 + 8u));
-                }
-                pos += sum;
-                i += 8u;
-                continue;
-            }
-            break;
-        }
-        int r = decode_slots_tail(slots, raw_ids, rank_count, d, tid_ptr,
-                                  &i, num_tokens, out_ptr, &pos, limit);
-        if (r != GS_OK) return r;
-        if (i >= num_tokens) break;
-    }
-    if (pos != limit)
-        return gs_set_error(GS_ERR_INVALID, "decoded output length %zu != expected %zu", pos, limit);
-    return GS_OK;
-}
-
-#if GS_ARCH_X86_64 && GS_LITTLE_ENDIAN
-static GS_TARGET_AVX2 int decode_slots_avx2_loop(const uint8_t *GS_RESTRICT slots,
-                                                 const uint8_t *GS_RESTRICT raw_ids,
-                                                 size_t rank_count,
-                                                 const gs_dict *GS_RESTRICT d,
-                                                 const uint8_t *GS_RESTRICT tid_ptr,
-                                                 size_t num_tokens,
-                                                 uint8_t *GS_RESTRICT out_ptr, size_t limit) {
     const uint8_t *tp = tid_ptr;
     const uint8_t *tend = tid_ptr + num_tokens * 2u;
     uint8_t *op = out_ptr;
     const uint8_t *oend = out_ptr + limit;
-    size_t i = 0;
-    size_t pos = 0;
-
     for (;;) {
-        while (tp + 16u <= tend) {
-            uint64_t q0 = gs_rd64(tp + 0u), q1 = gs_rd64(tp + 8u);
-            size_t id0 = (uint16_t)q0, id1 = (uint16_t)(q0 >> 16);
-            size_t id2 = (uint16_t)(q0 >> 32), id3 = (uint16_t)(q0 >> 48);
-            size_t id4 = (uint16_t)q1, id5 = (uint16_t)(q1 >> 16);
-            size_t id6 = (uint16_t)(q1 >> 32), id7 = (uint16_t)(q1 >> 48);
-            const uint8_t *a0 = slots + id0 * 16u;
-            const uint8_t *a1 = slots + id1 * 16u;
-            const uint8_t *a2 = slots + id2 * 16u;
-            const uint8_t *a3 = slots + id3 * 16u;
-            const uint8_t *a4 = slots + id4 * 16u;
-            const uint8_t *a5 = slots + id5 * 16u;
-            const uint8_t *a6 = slots + id6 * 16u;
-            const uint8_t *a7 = slots + id7 * 16u;
-            __m128i s0 = _mm_loadu_si128((const __m128i *)a0);
-            __m128i s1 = _mm_loadu_si128((const __m128i *)a1);
-            __m128i s2 = _mm_loadu_si128((const __m128i *)a2);
-            __m128i s3 = _mm_loadu_si128((const __m128i *)a3);
-            __m128i s4 = _mm_loadu_si128((const __m128i *)a4);
-            __m128i s5 = _mm_loadu_si128((const __m128i *)a5);
-            __m128i s6 = _mm_loadu_si128((const __m128i *)a6);
-            __m128i s7 = _mm_loadu_si128((const __m128i *)a7);
-            size_t l0 = a0[15], l1 = a1[15], l2 = a2[15], l3 = a3[15];
-            size_t l4 = a4[15], l5 = a5[15], l6 = a6[15], l7 = a7[15];
-            size_t lens_or = l0 | l1 | l2 | l3 | l4 | l5 | l6 | l7;
-            size_t l01 = l0 + l1, l23 = l2 + l3, l45 = l4 + l5, l67 = l6 + l7;
-            size_t l03 = l01 + l23, l47 = l45 + l67;
-            size_t sum = l03 + l47;
-            if (GS_LIKELY(lens_or <= 15u && op + sum <= oend)) {
+        while (tp + 8u <= tend) {
+            uint64_t w = gs_rd64(tp);
+            size_t id0 = (uint16_t)w, id1 = (uint16_t)(w >> 16);
+            size_t id2 = (uint16_t)(w >> 32), id3 = (uint16_t)(w >> 48);
+            uint64_t q0 = gs_rd64(slots + id0 * GS_SLOT_BYTES);
+            uint64_t q1 = gs_rd64(slots + id1 * GS_SLOT_BYTES);
+            uint64_t q2 = gs_rd64(slots + id2 * GS_SLOT_BYTES);
+            uint64_t q3 = gs_rd64(slots + id3 * GS_SLOT_BYTES);
+            size_t l0 = (size_t)(q0 >> 56), l1 = (size_t)(q1 >> 56);
+            size_t l2 = (size_t)(q2 >> 56), l3 = (size_t)(q3 >> 56);
+            size_t lens_or = l0 | l1 | l2 | l3;
+            size_t sum = (l0 + l1) + (l2 + l3);
+            if (GS_LIKELY(lens_or <= 7u && op + sum <= oend)) {
+                uint8_t *p0 = op;
+                uint8_t *p1 = p0 + l0;
+                uint8_t *p2 = p0 + (l0 + l1);
+                uint8_t *p3 = p0 + (sum - l3);
+                gs_wr64(p0, q0);
+                gs_wr64(p1, q1);
+                gs_wr64(p2, q2);
+                gs_wr64(p3, q3);
+                op = p0 + sum;
+                tp += 8u;
+                continue;
+            }
+            if (lens_or <= 15u && op + sum <= oend) {
                 uint8_t *p = op;
-                if (lens_or <= 8u) {
-                    _mm_storel_epi64((__m128i *)p, s0); p += l0;
-                    _mm_storel_epi64((__m128i *)p, s1); p += l1;
-                    _mm_storel_epi64((__m128i *)p, s2); p += l2;
-                    _mm_storel_epi64((__m128i *)p, s3); p += l3;
-                    _mm_storel_epi64((__m128i *)p, s4); p += l4;
-                    _mm_storel_epi64((__m128i *)p, s5); p += l5;
-                    _mm_storel_epi64((__m128i *)p, s6); p += l6;
-                    _mm_storel_epi64((__m128i *)p, s7); p += l7;
-                } else {
-                    _mm_storeu_si128((__m128i *)p, s0); p += l0;
-                    _mm_storeu_si128((__m128i *)p, s1); p += l1;
-                    _mm_storeu_si128((__m128i *)p, s2); p += l2;
-                    _mm_storeu_si128((__m128i *)p, s3); p += l3;
-                    _mm_storeu_si128((__m128i *)p, s4); p += l4;
-                    _mm_storeu_si128((__m128i *)p, s5); p += l5;
-                    _mm_storeu_si128((__m128i *)p, s6); p += l6;
-                    _mm_storeu_si128((__m128i *)p, s7); p += l7;
+                for (size_t k = 0; k < 4u; k++) {
+                    size_t id = gs_rd16(tp + k * 2u);
+                    uint64_t q = gs_rd64(slots + id * GS_SLOT_BYTES);
+                    size_t l = (size_t)(q >> 56);
+                    if (GS_LIKELY(l <= 7u)) {
+                        gs_wr64(p, q);
+                        p += l;
+                    } else {
+                        uint64_t h = gs_rd64(hi + id * GS_SLOT_BYTES);
+                        gs_wr64(p, (q & 0x00FFFFFFFFFFFFFFULL) | ((h & 0xFFu) << 56));
+                        if (l > 8u) gs_wr64(p + 8u, h >> 8);
+                        p += l;
+                    }
                 }
                 op = p;
-                tp += 16u;
+                tp += 8u;
                 continue;
             }
             break;
         }
-        i = (size_t)(tp - tid_ptr) / 2u;
-        pos = (size_t)(op - out_ptr);
+        size_t i = (size_t)(tp - tid_ptr) / 2u;
+        size_t pos = (size_t)(op - out_ptr);
         int r = decode_slots_tail(slots, raw_ids, rank_count, d, tid_ptr,
                                   &i, num_tokens, out_ptr, &pos, limit);
         if (r != GS_OK) return r;
+        op = out_ptr + pos;
         if (i >= num_tokens) break;
         tp = tid_ptr + i * 2u;
-        op = out_ptr + pos;
     }
-    if (pos != limit)
-        return gs_set_error(GS_ERR_INVALID, "decoded output length %zu != expected %zu", pos, limit);
+    if (op != oend)
+        return gs_set_error(GS_ERR_INVALID, "decoded output length %zu != expected %zu",
+                            (size_t)(op - out_ptr), limit);
     return GS_OK;
 }
-#endif
 
 static int decode_slots_loop(const uint8_t *GS_RESTRICT slots,
                              const uint8_t *GS_RESTRICT raw_ids, size_t rank_count,
                              const gs_dict *GS_RESTRICT d,
                              const uint8_t *GS_RESTRICT tid_ptr, size_t num_tokens,
                              uint8_t *GS_RESTRICT out_ptr, size_t limit) {
-#if GS_ARCH_X86_64 && GS_LITTLE_ENDIAN
-    if (gs_has_avx2())
-        return decode_slots_avx2_loop(slots, raw_ids, rank_count, d, tid_ptr, num_tokens, out_ptr, limit);
-#endif
     return decode_slots_scalar_loop(slots, raw_ids, rank_count, d, tid_ptr, num_tokens, out_ptr, limit);
 }
 

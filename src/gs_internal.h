@@ -165,6 +165,15 @@ void *gs_aligned_alloc(size_t size, size_t align, int zero_init);
 void *gs_aligned_alloc_filled_u64(size_t count, uint64_t value);
 void gs_aligned_free(void *p);
 
+/* Decode slot table layout: two 65536-entry regions of padded 8-byte slots.
+ * Slot bytes 0..6 hold the first 7 token bytes and byte 7 holds the length
+ * (0..15, 255 = escape/invalid).  The high region holds bytes 7..14 for
+ * tokens with length 8..15. */
+#define GS_SLOT_BYTES 8u
+#define GS_SLOT_LO_BYTES ((size_t)65536u * GS_SLOT_BYTES)
+#define GS_SLOT_HI_OFF GS_SLOT_LO_BYTES
+#define GS_SLOT_TABLE_BYTES (GS_SLOT_LO_BYTES * 2u)
+
 /* Runtime CPU feature detection (cached after first probe) */
 int gs_has_avx2(void);
 int gs_has_bmi2(void);
