@@ -1,3 +1,6 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "greedyspeedy.h"
 #include <math.h>
 #include <stdio.h>
@@ -799,6 +802,203 @@ static void test_concurrent_reads(void) {
     gs_dict_free(d);
 }
 
+static void set_train_threads(const char *v) {
+#if defined(_WIN32)
+    _putenv_s("GS_TRAIN_THREADS", v ? v : "");
+#else
+    if (v) setenv("GS_TRAIN_THREADS", v, 1);
+    else unsetenv("GS_TRAIN_THREADS");
+#endif
+}
+
+/* Deterministic pseudo-random lowercase words separated by spaces. */
+static uint8_t *make_parallel_text(size_t words, size_t repeat, size_t *out_len) {
+    uint64_t s = 0x1234567ull;
+    size_t cap = words * 10u * repeat + 16u;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return NULL;
+    size_t n = 0;
+    for (size_t r = 0; r < repeat; r++) {
+        for (size_t i = 0; i < words; i++) {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            size_t wl = 3u + (size_t)(s % 6u);
+            for (size_t k = 0; k < wl; k++) {
+                s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+                buf[n++] = (uint8_t)('a' + (s % 26u));
+            }
+            buf[n++] = ' ';
+        }
+    }
+    *out_len = n;
+    return buf;
+}
+
+/* Fixed block of `words` pseudo-random words, repeated `repeat` times. */
+static uint8_t *make_repeated_text(size_t words, size_t repeat, size_t *out_len) {
+    size_t blen = 0;
+    uint8_t *block = make_parallel_text(words, 1, &blen);
+    if (!block) return NULL;
+    if (repeat && blen > SIZE_MAX / repeat) { free(block); return NULL; }
+    size_t total = blen * repeat;
+    uint8_t *buf = (uint8_t *)malloc(total ? total : 1);
+    if (!buf) { free(block); return NULL; }
+    for (size_t r = 0; r < repeat; r++) memcpy(buf + r * blen, block, blen);
+    free(block);
+    *out_len = total;
+    return buf;
+}
+
+static void test_train_parallel(void) {
+    /* About 1.7 MiB of distinct pseudo-random words: more than 1M word
+       symbols, enough to trigger the parallel initial pair count
+       (>= 256 words, >= 1M symbols). */
+    size_t tlen = 0;
+    uint8_t *text = make_parallel_text(400, 650, &tlen);
+    CHECK(text != NULL && tlen > (1u << 20));
+    if (!text) return;
+    gs_train_options o;
+    memset(&o, 0, sizeof(o));
+    o.vocab_size = 340;
+    gs_train_result r1, r4;
+    gs_train_stats s1, s4;
+    memset(&r1, 0, sizeof(r1)); memset(&r4, 0, sizeof(r4));
+    set_train_threads("1");
+    int a = gs_train_bpe(text, tlen, &o, &r1, &s1);
+    set_train_threads("4");
+    int b = gs_train_bpe(text, tlen, &o, &r4, &s4);
+    set_train_threads(NULL);
+    CHECK(a == GS_OK && b == GS_OK);
+    if (a == GS_OK && b == GS_OK) {
+        CHECK(r1.merge_count == r4.merge_count && r1.vocab_size == r4.vocab_size);
+        CHECK(r1.merge_count > 10);
+        CHECK(r1.merge_count == 0 ||
+              memcmp(r1.merges, r4.merges, r1.merge_count * sizeof(gs_merge)) == 0);
+        CHECK(s1.words == s4.words && s1.merges == s4.merges && s1.bytes_in == s4.bytes_in);
+        gs_dict *d1 = NULL, *d4 = NULL;
+        CHECK(gs_merge_tokens_to_dict("trained", r1.merges, r1.merge_count, NULL, 0, NULL, 0, &d1) == GS_OK);
+        CHECK(gs_merge_tokens_to_dict("trained", r4.merges, r4.merge_count, NULL, 0, NULL, 0, &d4) == GS_OK);
+        if (d1 && d4) {
+            uint8_t h1[32], h4[32];
+            CHECK(gs_dict_hash(d1, h1) == GS_OK && gs_dict_hash(d4, h4) == GS_OK);
+            CHECK(memcmp(h1, h4, 32) == 0);
+        }
+        gs_dict_free(d1); gs_dict_free(d4);
+    }
+    gs_train_result_free(&r1);
+    gs_train_result_free(&r4);
+    free(text);
+
+    /* More than 8 MiB of input: chunked word counting runs in parallel and
+       the max_words cap triggers the serial recount. Results must still
+       match the serial path. */
+    size_t blen = 0;
+    uint8_t *big = make_repeated_text(150, 9000, &blen);
+    CHECK(big != NULL && blen > (8u << 20));
+    if (big) {
+        memset(&o, 0, sizeof(o));
+        o.vocab_size = 300;
+        o.pretokenizer = GS_PRETOK_WHITESPACE;
+        o.max_words = 50;
+        memset(&r1, 0, sizeof(r1)); memset(&r4, 0, sizeof(r4));
+        set_train_threads("1");
+        a = gs_train_bpe(big, blen, &o, &r1, &s1);
+        set_train_threads("4");
+        b = gs_train_bpe(big, blen, &o, &r4, &s4);
+        set_train_threads(NULL);
+        CHECK(a == GS_OK && b == GS_OK);
+        if (a == GS_OK && b == GS_OK) {
+            CHECK(s1.words <= 50 && s1.words == s4.words);
+            CHECK(r1.merge_count == r4.merge_count);
+            CHECK(r1.merge_count == 0 ||
+                  memcmp(r1.merges, r4.merges, r1.merge_count * sizeof(gs_merge)) == 0);
+        }
+        gs_train_result_free(&r1);
+        gs_train_result_free(&r4);
+        free(big);
+    }
+
+    /* Parallel evaluation over several 1 MiB chunks matches serial eval. */
+    size_t elen = 0;
+    uint8_t *evalbuf = make_repeated_text(600, 1000, &elen);
+    CHECK(evalbuf != NULL && elen > (3u << 20));
+    if (evalbuf) {
+        gs_dict *dp = NULL;
+        CHECK(build_mini_from_tokens(&dp, "mini", 0) == GS_OK);
+        if (dp) {
+            gs_eval_result e1, e4;
+            memset(&e1, 0, sizeof(e1)); memset(&e4, 0, sizeof(e4));
+            set_train_threads("1");
+            int ra = gs_eval_dict(dp, evalbuf, elen, &e1);
+            set_train_threads("4");
+            int rb = gs_eval_dict(dp, evalbuf, elen, &e4);
+            set_train_threads(NULL);
+            CHECK(ra == GS_OK && rb == GS_OK);
+            if (ra == GS_OK && rb == GS_OK) {
+                CHECK(e1.heldout_bytes == e4.heldout_bytes && e1.tokens == e4.tokens);
+                CHECK(fabs(e1.fertility - e4.fertility) < 1e-12);
+                CHECK(e1.n_cutoffs == e4.n_cutoffs);
+                for (uint32_t i = 0; i < e1.n_cutoffs && i < 4; i++) {
+                    CHECK(e1.cutoff_merges[i] == e4.cutoff_merges[i]);
+                    CHECK(fabs(e1.cutoff_match_pct[i] - e4.cutoff_match_pct[i]) < 1e-12);
+                    CHECK(fabs(e1.cutoff_byte_pct[i] - e4.cutoff_byte_pct[i]) < 1e-12);
+                }
+            }
+            gs_dict_free(dp);
+        }
+        free(evalbuf);
+    }
+}
+
+static void test_zdict_metadata(void) {
+    gs_merge merges[4] = {
+        { 0, 'a', 'b', 256 }, { 1, 'c', 'd', 257 },
+        { 2, 256, 257, 258 }, { 3, 'e', 'f', 259 },
+    };
+    static const uint8_t zd[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    gs_dict *d = NULL;
+    CHECK(gs_merge_tokens_to_dict("meta", merges, 4, NULL, 0, zd, sizeof(zd), &d) == GS_OK);
+    if (!d) return;
+    CHECK(d->zdict != NULL && d->zdict_len == sizeof(zd) &&
+          memcmp(d->zdict, zd, sizeof(zd)) == 0);
+    uint8_t *ser = NULL; size_t slen = 0;
+    CHECK(gs_dict_write(d, NULL, 0, zd, sizeof(zd), &ser, &slen) == GS_OK);
+    gs_dict *d2 = NULL;
+    CHECK(ser && gs_dict_from_bytes(ser, slen, &d2) == GS_OK);
+    if (d2) {
+        CHECK(d2->zdict_len == sizeof(zd) && d2->zdict &&
+              memcmp(d2->zdict, zd, sizeof(zd)) == 0);
+        uint8_t h1[32], h2[32];
+        CHECK(gs_dict_hash(d, h1) == GS_OK && gs_dict_hash(d2, h2) == GS_OK);
+        CHECK(memcmp(h1, h2, 32) == 0);
+        /* Packing ignores zdict, so the packed bytes match a plain dict. */
+        gs_dict *plain = NULL;
+        CHECK(gs_merge_tokens_to_dict("meta", merges, 4, NULL, 0, NULL, 0, &plain) == GS_OK);
+        if (plain) {
+            uint16_t tk[2] = { 258, 259 };
+            uint8_t *pk1 = NULL, *pk2 = NULL; size_t l1 = 0, l2 = 0;
+            CHECK(gs_pack_u16(d, tk, 2, 0xff, &pk1, &l1) == GS_OK);
+            CHECK(gs_pack_u16(plain, tk, 2, 0xff, &pk2, &l2) == GS_OK);
+            CHECK(l1 == l2 && (l1 == 0 || memcmp(pk1, pk2, l1) == 0));
+            free(pk1); free(pk2);
+            gs_dict_free(plain);
+        }
+        gs_dict_free(d2);
+    }
+    free(ser);
+    gs_dict_free(d);
+    /* Oversized zdict is rejected at construction. */
+    size_t big_len = (1u << 20) + 1u;
+    uint8_t *big = (uint8_t *)calloc(big_len, 1);
+    CHECK(big != NULL);
+    if (big) {
+        gs_dict *bad = NULL;
+        CHECK(gs_merge_tokens_to_dict("meta", merges, 4, NULL, 0, big, big_len, &bad) == GS_ERR_INVALID &&
+              bad == NULL);
+        free(big);
+    }
+    CHECK(GS_VERSION_MAJOR >= 1 && GS_VERSION_STRING[0] != '\0');
+}
+
 int main(void) {
     test_concurrent_reads();
     test_sha256();
@@ -810,6 +1010,8 @@ int main(void) {
     test_train_limits_and_eval();
     test_packed_error_cases();
     test_in_memory_edge_cases();
+    test_train_parallel();
+    test_zdict_metadata();
     if (failures) { fprintf(stderr, "%d of %d check(s) failed\n", failures, checks); return 1; }
     printf("all tests passed (%d checks)\n", checks);
     return 0;

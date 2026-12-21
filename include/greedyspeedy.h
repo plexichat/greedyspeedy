@@ -8,6 +8,11 @@
 extern "C" {
 #endif
 
+#define GS_VERSION_MAJOR 1
+#define GS_VERSION_MINOR 1
+#define GS_VERSION_PATCH 0
+#define GS_VERSION_STRING "1.1.0"
+
 #define GS_OK 0
 #define GS_ERR_INVALID -1
 #define GS_ERR_NOMEM -2
@@ -68,7 +73,7 @@ typedef struct {
 
     uint8_t *manifest;     /* raw manifest JSON (optional) */
     size_t manifest_len;
-    uint8_t *zdict;        /* optional entropy dict blob */
+    uint8_t *zdict;        /* optional opaque metadata blob (preserved and hashed) */
     size_t zdict_len;
 
     gs_ac *ac;
@@ -237,7 +242,9 @@ int gs_pack_u16(const gs_dict *d, const uint16_t *tokens, size_t n_tokens,
 int gs_unpack_u16(const gs_dict *d, const uint8_t *packed, size_t packed_len,
                   uint16_t **out, size_t *out_len);
 
-/* BPE training & evaluation. */
+/* BPE training & evaluation. Training and evaluation use worker threads by
+ * default. Set GS_TRAIN_THREADS=N to cap the thread count (1 = serial).
+ * Results do not depend on the thread count. */
 int gs_train_bpe(const uint8_t *input, size_t input_len,
                  const gs_train_options *opts,
                  gs_train_result *result, gs_train_stats *stats);

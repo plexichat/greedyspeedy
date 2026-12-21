@@ -417,7 +417,7 @@ int gs_dict_validate(const gs_dict *d) {
     if (d->vocab_size < GS_BASE_VOCAB)
         return gs_set_error(GS_ERR_INVALID, "vocab size %u < base %u", d->vocab_size, GS_BASE_VOCAB);
     if (d->zdict_len > (1u << 20))
-        return gs_set_error(GS_ERR_INVALID, "zstd-dict length %zu exceeds max", d->zdict_len);
+        return gs_set_error(GS_ERR_INVALID, "zdict length %zu exceeds max", d->zdict_len);
     if (!d->token_arena || !d->token_off || !d->token_len || !d->descs ||
         !d->token_lens || !d->slot_table || !d->inline4)
         return gs_set_error(GS_ERR_INVALID, "dict vocab tables incomplete");
@@ -482,7 +482,7 @@ static int build_from_tokens_inner(const char *name,
         return gs_set_error(GS_ERR_INVALID, "vocab_size %u out of range [%u..%u]",
                             vocab_size, GS_BASE_VOCAB, GS_MAX_VOCAB);
     if (zdict_len > (1u << 20))
-        return gs_set_error(GS_ERR_INVALID, "zstd-dict length exceeds max");
+        return gs_set_error(GS_ERR_INVALID, "zdict length exceeds max");
     if (merges && merge_count != vocab_size - GS_BASE_VOCAB)
         return gs_set_error(GS_ERR_INVALID, "merge_count %u != vocab_size %u - 256",
                             merge_count, vocab_size);
@@ -577,7 +577,7 @@ static int merge_tokens_to_dict_inner(const char *name,
     if (merge_count && !merges)
         return gs_set_error(GS_ERR_INVALID, "null merges with nonzero merge_count");
     if (zdict_len > (1u << 20))
-        return gs_set_error(GS_ERR_INVALID, "zstd-dict length exceeds max");
+        return gs_set_error(GS_ERR_INVALID, "zdict length exceeds max");
 
     gs_dict *d = (gs_dict *)calloc(1, sizeof(gs_dict));
     if (!d) return GS_ERR_NOMEM;
@@ -721,11 +721,11 @@ int gs_dict_from_bytes_no_ac(const uint8_t *data, size_t len, gs_dict **out) {
     uint32_t zdict_len = gs_rd32(data + pos); pos += 4;
     if (zdict_len > (1u << 20)) {
         free(name); free(merges);
-        return gs_set_error(GS_ERR_INVALID, "zstd-dict length exceeds max");
+        return gs_set_error(GS_ERR_INVALID, "zdict length exceeds max");
     }
     if (len < pos + (size_t)zdict_len + 32) {
         free(name); free(merges);
-        return gs_set_error(GS_ERR_INVALID, "dict truncated in zstd-dict section");
+        return gs_set_error(GS_ERR_INVALID, "dict truncated in zdict section");
     }
     const uint8_t *zptr = data + pos;
     pos += zdict_len;
@@ -746,7 +746,7 @@ int gs_dict_from_bytes_no_ac(const uint8_t *data, size_t len, gs_dict **out) {
             hex_encode(got, 32, want);
             if (strcmp(want, msha) != 0) {
                 free(name); free(merges);
-                return gs_set_error(GS_ERR_INVALID, "bundled zstd-dict SHA-256 mismatch");
+                return gs_set_error(GS_ERR_INVALID, "bundled zdict SHA-256 mismatch");
             }
         }
     }
@@ -850,7 +850,7 @@ int gs_dict_write(const gs_dict *d, const uint8_t *manifest, size_t manifest_len
     if (d->vocab_size < GS_BASE_VOCAB) return gs_set_error(GS_ERR_INVALID, "vocab too small");
     if ((uint32_t)d->vocab_size != GS_BASE_VOCAB + d->merge_count)
         return gs_set_error(GS_ERR_INVALID, "vocab/merge mismatch");
-    if (zdict_len > (1u << 20)) return gs_set_error(GS_ERR_INVALID, "zstd-dict too long");
+    if (zdict_len > (1u << 20)) return gs_set_error(GS_ERR_INVALID, "zdict too long");
     for (uint32_t i = 0; i < d->merge_count; i++) {
         if (d->merges[i].new_token != GS_BASE_VOCAB + i)
             return gs_set_error(GS_ERR_INVALID, "merge order mismatch");

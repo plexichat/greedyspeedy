@@ -1,6 +1,18 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
 #include "gs_internal.h"
 #include "unicode_tables.h"
 #include <math.h>
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <pthread.h>
+#  include <unistd.h>
+#endif
 
 #define GS_COUNT_BLOCK (4u << 20)
 #define GS_COUNT_GROUP_CHUNKS 32u
@@ -8,6 +20,88 @@
 #define GS_MAX_TRAIN_INPUT (10ull << 30)
 #define GS_DEFAULT_MAX_WORDS (1u << 20)
 #define GS_PAIR_CAP_PER_WORD 4u
+#define GS_TRAIN_MAX_THREADS 16
+
+/* Minimal worker-thread helper for data-parallel training steps. */
+typedef struct {
+    void (*run)(void *arg);
+    void *arg;
+} gs_work;
+
+#if defined(_WIN32)
+static DWORD WINAPI gs_work_tramp(LPVOID p) {
+    gs_work *w = (gs_work *)p;
+    w->run(w->arg);
+    return 0;
+}
+#else
+static void *gs_work_tramp(void *p) {
+    gs_work *w = (gs_work *)p;
+    w->run(w->arg);
+    return NULL;
+}
+#endif
+
+/* Run works[0..n-1] on n threads (work 0 on the caller). A thread that
+   cannot be created runs its work inline, so no work is ever dropped. */
+static void gs_work_run(gs_work *works, int n) {
+    if (n <= 0) return;
+    if (n == 1) { works[0].run(works[0].arg); return; }
+#if defined(_WIN32)
+    HANDLE th[GS_TRAIN_MAX_THREADS];
+    for (int i = 1; i < n; i++)
+        th[i] = CreateThread(NULL, 0, gs_work_tramp, &works[i], 0, NULL);
+    works[0].run(works[0].arg);
+    for (int i = 1; i < n; i++) {
+        if (th[i]) { WaitForSingleObject(th[i], INFINITE); CloseHandle(th[i]); }
+        else works[i].run(works[i].arg);
+    }
+#else
+    pthread_t th[GS_TRAIN_MAX_THREADS];
+    int started[GS_TRAIN_MAX_THREADS];
+    for (int i = 1; i < n; i++)
+        started[i] = pthread_create(&th[i], NULL, gs_work_tramp, &works[i]) == 0;
+    works[0].run(works[0].arg);
+    for (int i = 1; i < n; i++) {
+        if (started[i]) pthread_join(th[i], NULL);
+        else works[i].run(works[i].arg);
+    }
+#endif
+}
+
+static int gs_hw_threads(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors > 0 ? (int)si.dwNumberOfProcessors : 1;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)n : 1;
+#endif
+}
+
+/* Worker count for one parallel step. GS_TRAIN_THREADS overrides the
+   default (online CPUs, at most 8); 1 forces the serial path. */
+static int gs_train_threads(size_t work_items) {
+    int n = 0;
+    const char *env = getenv("GS_TRAIN_THREADS");
+    if (env && *env) {
+        char *end = NULL;
+        long v = strtol(env, &end, 10);
+        if (end != env && v >= 1) {
+            if (v > GS_TRAIN_MAX_THREADS) v = GS_TRAIN_MAX_THREADS;
+            n = (int)v;
+        }
+    }
+    if (n == 0) {
+        n = gs_hw_threads();
+        if (n > 8) n = 8;
+    }
+    if (n < 1) n = 1;
+    if (work_items < 2) return 1;
+    if ((size_t)n > work_items) n = (int)work_items;
+    return n;
+}
 
 typedef struct {
     uint8_t *data;
@@ -16,6 +110,15 @@ typedef struct {
     uint16_t *sym;
     uint32_t slen, scap;
 } train_word;
+
+/* Odd slot step for walking one power-of-two hash table while merging it into
+   another. Slot order is close to hash order, and inserting keys in ascending
+   hash order makes linear probing quadratic; the scrambled walk keeps merge
+   insertion order close to random. */
+static size_t gs_scatter_step(size_t cap) {
+    size_t step = (size_t)0x9E3779B1u & (cap - 1u);
+    return step | 1u;
+}
 
 typedef struct {
     uint32_t key;
@@ -187,6 +290,25 @@ static void pair_words_remove(pair_entry *e, uint32_t wi) {
     }
     e->widx[hole] = 0;
     e->n_words--;
+}
+
+static int pair_words_append(pair_entry *e, const uint32_t *src, uint32_t n) {
+    if (n == 0) return GS_OK;
+    if (n > UINT32_MAX - e->n_words) return GS_ERR_NOMEM;
+    uint32_t need = e->n_words + n;
+    if (need > e->cap_words) {
+        uint32_t nc = e->cap_words ? e->cap_words : 4u;
+        while (nc < need) {
+            if (nc > UINT32_MAX / 2u) { nc = need; break; }
+            nc *= 2u;
+        }
+        uint32_t *q = (uint32_t *)realloc(e->words, sizeof(uint32_t) * (size_t)nc);
+        if (!q) return GS_ERR_NOMEM;
+        e->words = q; e->cap_words = nc;
+    }
+    memcpy(e->words + e->n_words, src, sizeof(uint32_t) * (size_t)n);
+    e->n_words = need;
+    return GS_OK;
 }
 
 static int affected_mark(pair_map *m, pair_entry *e, uint32_t key,
@@ -436,8 +558,7 @@ static int word_map_init(word_map *m, size_t cap) {
 static void word_map_free(word_map *m) {
     free(m->tab); m->tab = NULL; m->cap = m->len = 0;
 }
-static int word_map_grow(word_map *m) {
-    size_t ncap = m->cap ? m->cap * 2 : 1024;
+static int word_map_rehash(word_map *m, size_t ncap) {
     wmap_ent *nt = (wmap_ent *)calloc(ncap, sizeof(wmap_ent));
     if (!nt) return GS_ERR_NOMEM;
     size_t mask = ncap - 1;
@@ -449,9 +570,24 @@ static int word_map_grow(word_map *m) {
         nt[j] = *e;
     }
     free(m->tab);
-    m->tab = nt; m->cap = ncap;
+    m->tab = nt;
+    m->cap = ncap;
     return GS_OK;
 }
+static int word_map_grow(word_map *m) {
+    return word_map_rehash(m, m->cap ? m->cap * 2 : 1024);
+}
+/* Grow m so that `want` entries fit without further rehashing. */
+static int word_map_reserve(word_map *m, size_t want) {
+    size_t cap = m->cap ? m->cap : 1024u;
+    while ((uint64_t)want * 10u >= (uint64_t)cap * 7u) {
+        if (cap > (SIZE_MAX >> 1)) return GS_ERR_NOMEM;
+        cap <<= 1;
+    }
+    if (cap == m->cap) return GS_OK;
+    return word_map_rehash(m, cap);
+}
+
 static wmap_ent *word_map_get(word_map *m, const uint8_t *p, uint32_t len, int create, int *oom) {
     *oom = 0;
     if (!m->tab) {
@@ -556,31 +692,120 @@ static int recount_chunk(word_map *out, const word_map *survivors,
     return r;
 }
 
+#define GS_COUNT_CHUNKS_PER_WORKER 4u
+
+typedef struct {
+    const uint8_t *sample;
+    size_t sample_len;
+    gs_pretokenizer pre;
+    size_t chunk, chunk_end;    /* range [chunk, chunk_end) */
+    const word_map *survivors;  /* NULL: count all words; else recount only survivors */
+    word_map map;
+    int rc;
+} count_task;
+
+static void count_task_run(void *p) {
+    count_task *t = (count_task *)p;
+    for (size_t c = t->chunk; c < t->chunk_end; c++) {
+        size_t off = c * GS_COUNT_BLOCK;
+        size_t clen = t->sample_len - off < GS_COUNT_BLOCK ? t->sample_len - off : GS_COUNT_BLOCK;
+        int r = t->survivors
+                    ? recount_chunk(&t->map, t->survivors, t->sample + off, clen, t->pre)
+                    : count_chunk(&t->map, t->sample + off, clen, t->pre);
+        if (r != GS_OK) { t->rc = r; return; }
+    }
+}
+
+/* Count (or recount) chunks [c0..c1) into acc. Parallel mode gives each worker
+   a run of chunks and merges the workers' local maps in worker order, so word
+   frequencies and the word set match the serial loop. Recounts are cheap and
+   always run serially. */
+static int count_chunks_parallel(word_map *acc, const uint8_t *sample, size_t sample_len,
+                                 gs_pretokenizer pre, size_t c0, size_t c1,
+                                 const word_map *survivors, int nthreads) {
+    if (survivors) nthreads = 1;
+    if (nthreads > GS_TRAIN_MAX_THREADS) nthreads = GS_TRAIN_MAX_THREADS;
+    if (nthreads <= 1) {
+        for (size_t c = c0; c < c1; c++) {
+            size_t off = c * GS_COUNT_BLOCK;
+            size_t clen = sample_len - off < GS_COUNT_BLOCK ? sample_len - off : GS_COUNT_BLOCK;
+            int r = survivors ? recount_chunk(acc, survivors, sample + off, clen, pre)
+                              : count_chunk(acc, sample + off, clen, pre);
+            if (r != GS_OK) return r;
+        }
+        return GS_OK;
+    }
+    int r = GS_OK;
+    size_t window = (size_t)nthreads * GS_COUNT_CHUNKS_PER_WORKER;
+    for (size_t w = c0; w < c1 && r == GS_OK; w += window) {
+        size_t we = w + window;
+        if (we > c1) we = c1;
+        count_task tasks[GS_TRAIN_MAX_THREADS];
+        gs_work works[GS_TRAIN_MAX_THREADS];
+        memset(tasks, 0, sizeof(tasks));
+        int n = 0;
+        size_t pos = w;
+        for (int i = 0; i < nthreads && pos < we; i++) {
+            size_t ce = pos + GS_COUNT_CHUNKS_PER_WORKER;
+            if (ce > we) ce = we;
+            tasks[n].sample = sample;
+            tasks[n].sample_len = sample_len;
+            tasks[n].pre = pre;
+            tasks[n].chunk = pos;
+            tasks[n].chunk_end = ce;
+            tasks[n].survivors = NULL;
+            tasks[n].rc = GS_OK;
+            works[n].run = count_task_run;
+            works[n].arg = &tasks[n];
+            n++;
+            pos = ce;
+        }
+        gs_work_run(works, n);
+        size_t want = acc->len;
+        for (int i = 0; i < n; i++) {
+            if (tasks[i].rc != GS_OK) { r = tasks[i].rc; break; }
+            if (tasks[i].map.len > SIZE_MAX - want) { r = GS_ERR_NOMEM; break; }
+            want += tasks[i].map.len;
+        }
+        if (r == GS_OK && want > acc->len && word_map_reserve(acc, want) != GS_OK)
+            r = GS_ERR_NOMEM;
+        for (int i = 0; i < n && r == GS_OK; i++) {
+            word_map *lm = &tasks[i].map;
+            size_t step = lm->cap ? gs_scatter_step(lm->cap) : 0;
+            size_t j = 0;
+            for (size_t visit = 0; visit < lm->cap; visit++, j = (j + step) & (lm->cap - 1u)) {
+                wmap_ent *e = &lm->tab[j];
+                if (!e->used) continue;
+                r = word_map_add(acc, e->p, e->len, e->freq);
+                if (r != GS_OK) break;
+            }
+        }
+        for (int i = 0; i < n; i++) word_map_free(&tasks[i].map);
+    }
+    return r;
+}
+
 static int count_chunks_bounded(word_map *acc, const uint8_t *sample, size_t sample_len,
                                 gs_pretokenizer pre, size_t max_words,
                                 int *pruned_out) {
     *pruned_out = 0;
     if (sample_len == 0) return GS_OK;
     size_t n_chunks = (sample_len + GS_COUNT_BLOCK - 1u) / GS_COUNT_BLOCK;
+    /* Below two full chunks the thread start-up and merge cost outweigh the
+       gain, so keep small samples on the serial path. */
+    int ntw = sample_len >= 2u * GS_COUNT_BLOCK ? gs_train_threads(n_chunks) : 1;
+    if (ntw > 4) ntw = 4;
     if (max_words == 0 || n_chunks <= GS_COUNT_GROUP_CHUNKS) {
-        for (size_t c = 0; c < n_chunks; c++) {
-            size_t off = c * GS_COUNT_BLOCK;
-            size_t clen = sample_len - off < GS_COUNT_BLOCK ? sample_len - off : GS_COUNT_BLOCK;
-            int r = count_chunk(acc, sample + off, clen, pre);
-            if (r != GS_OK) return r;
-        }
+        int r = count_chunks_parallel(acc, sample, sample_len, pre, 0, n_chunks, NULL, ntw);
+        if (r != GS_OK) return r;
         if (max_words > 0 && acc->len > max_words) {
-            int r = word_map_cap(acc, max_words);
+            r = word_map_cap(acc, max_words);
             if (r != GS_OK) return r;
             /* recount survivors exactly */
             word_map surv = *acc;
             word_map out = {0};
-            for (size_t c = 0; c < n_chunks; c++) {
-                size_t off = c * GS_COUNT_BLOCK;
-                size_t clen = sample_len - off < GS_COUNT_BLOCK ? sample_len - off : GS_COUNT_BLOCK;
-                int r2 = recount_chunk(&out, &surv, sample + off, clen, pre);
-                if (r2 != GS_OK) { word_map_free(&out); return r2; }
-            }
+            r = count_chunks_parallel(&out, sample, sample_len, pre, 0, n_chunks, &surv, ntw);
+            if (r != GS_OK) { word_map_free(&out); return r; }
             word_map_free(acc);
             *acc = out;
         }
@@ -591,22 +816,27 @@ static int count_chunks_bounded(word_map *acc, const uint8_t *sample, size_t sam
         size_t ge = g + GS_COUNT_GROUP_CHUNKS;
         if (ge > n_chunks) ge = n_chunks;
         word_map grp = {0};
-        for (size_t c = g; c < ge; c++) {
-            size_t off = c * GS_COUNT_BLOCK;
-            size_t clen = sample_len - off < GS_COUNT_BLOCK ? sample_len - off : GS_COUNT_BLOCK;
-            int r = count_chunk(&grp, sample + off, clen, pre);
-            if (r != GS_OK) { word_map_free(&grp); return r; }
+        int r = count_chunks_parallel(&grp, sample, sample_len, pre, g, ge, NULL, ntw);
+        if (r != GS_OK) { word_map_free(&grp); return r; }
+        if (grp.len > SIZE_MAX - acc->len) { word_map_free(&grp); return GS_ERR_NOMEM; }
+        size_t want = acc->len + grp.len;
+        if (want > acc->len && word_map_reserve(acc, want) != GS_OK) {
+            word_map_free(&grp);
+            return GS_ERR_NOMEM;
         }
-        for (size_t i = 0; i < grp.cap; i++) {
-            wmap_ent *e = &grp.tab[i];
-            if (!e->used) continue;
-            int r = word_map_add(acc, e->p, e->len, e->freq);
-            if (r != GS_OK) { word_map_free(&grp); return r; }
+        if (grp.cap) {
+            size_t grp_step = gs_scatter_step(grp.cap), gj = 0;
+            for (size_t visit = 0; visit < grp.cap; visit++, gj = (gj + grp_step) & (grp.cap - 1u)) {
+                wmap_ent *e = &grp.tab[gj];
+                if (!e->used) continue;
+                r = word_map_add(acc, e->p, e->len, e->freq);
+                if (r != GS_OK) { word_map_free(&grp); return r; }
+            }
         }
         word_map_free(&grp);
         if (acc->len > max_words * 2u) {
-            int r = word_map_cap(acc, max_words);
-            if (r != GS_OK) return r;
+            int r2 = word_map_cap(acc, max_words);
+            if (r2 != GS_OK) return r2;
             pruned = 1;
         }
     }
@@ -618,12 +848,8 @@ static int count_chunks_bounded(word_map *acc, const uint8_t *sample, size_t sam
     if (pruned) {
         word_map surv = *acc;
         word_map out = {0};
-        for (size_t c = 0; c < n_chunks; c++) {
-            size_t off = c * GS_COUNT_BLOCK;
-            size_t clen = sample_len - off < GS_COUNT_BLOCK ? sample_len - off : GS_COUNT_BLOCK;
-            int r = recount_chunk(&out, &surv, sample + off, clen, pre);
-            if (r != GS_OK) { word_map_free(&out); return r; }
-        }
+        int r = count_chunks_parallel(&out, sample, sample_len, pre, 0, n_chunks, &surv, ntw);
+        if (r != GS_OK) { word_map_free(&out); return r; }
         word_map_free(acc);
         *acc = out;
     }
@@ -669,6 +895,91 @@ static int add_word_pairs(pair_map *m, train_word *w, uint32_t wi,
         if (affected_mark(m, e, key, affected, an, acap) != GS_OK) return GS_ERR_NOMEM;
     }
     return GS_OK;
+}
+
+typedef struct {
+    train_word *words;
+    uint32_t begin, end;
+    pair_map map;
+    int rc;
+} pair_count_task;
+
+static void pair_count_task_run(void *p) {
+    pair_count_task *t = (pair_count_task *)p;
+    for (uint32_t wi = t->begin; wi < t->end; wi++) {
+        train_word *w = &t->words[wi];
+        for (uint32_t i = 0; i + 1 < w->slen; i++) {
+            uint32_t key = pair_key(w->sym[i], w->sym[i + 1]);
+            pair_entry *e = pair_map_get(&t->map, key, 1);
+            if (!e) { t->rc = GS_ERR_NOMEM; return; }
+            e->freq += w->freq;
+            if (pair_words_add(e, wi) != GS_OK) { t->rc = GS_ERR_NOMEM; return; }
+        }
+    }
+}
+
+/* Initial pair count over all words. In parallel mode each worker counts a
+   contiguous word range into its own map; maps are merged in word-range
+   order, so pair frequencies and per-pair word lists match the serial loop. */
+static int build_initial_pairs(pair_map *pm, train_word *words, uint32_t nwords, int nt) {
+    if (nt <= 1) {
+        uint32_t *affected = NULL;
+        size_t an = 0, acap = 0;
+        int r = GS_OK;
+        for (uint32_t wi = 0; wi < nwords; wi++) {
+            r = add_word_pairs(pm, &words[wi], wi, NULL, 0, &affected, &an, &acap);
+            if (r != GS_OK) break;
+        }
+        free(affected);
+        return r;
+    }
+    if (nt > GS_TRAIN_MAX_THREADS) nt = GS_TRAIN_MAX_THREADS;
+    pair_count_task tasks[GS_TRAIN_MAX_THREADS];
+    gs_work works[GS_TRAIN_MAX_THREADS];
+    memset(tasks, 0, sizeof(tasks));
+    uint32_t per = nwords / (uint32_t)nt;
+    uint32_t rem = nwords % (uint32_t)nt;
+    uint32_t pos = 0;
+    for (int i = 0; i < nt; i++) {
+        uint32_t cnt = per + ((uint32_t)i < rem ? 1u : 0u);
+        tasks[i].words = words;
+        tasks[i].begin = pos;
+        tasks[i].end = pos + cnt;
+        tasks[i].rc = GS_OK;
+        pos += cnt;
+        works[i].run = pair_count_task_run;
+        works[i].arg = &tasks[i];
+    }
+    gs_work_run(works, nt);
+    int r = GS_OK;
+    for (int i = 0; i < nt; i++) {
+        if (tasks[i].rc != GS_OK) { r = tasks[i].rc; break; }
+    }
+    for (int i = 0; i < nt && r == GS_OK; i++) {
+        pair_map *lm = &tasks[i].map;
+        size_t step = lm->cap ? gs_scatter_step(lm->cap) : 0;
+        size_t j = 0;
+        for (size_t visit = 0; visit < lm->cap; visit++, j = (j + step) & (lm->cap - 1u)) {
+            pair_entry *le = &lm->tab[j];
+            if (!le->used) continue;
+            pair_entry *ge = pair_map_get(pm, le->key, 1);
+            if (!ge) { r = GS_ERR_NOMEM; break; }
+            ge->freq += le->freq;
+            if (pair_words_append(ge, le->words, le->n_words) != GS_OK) {
+                r = GS_ERR_NOMEM;
+                break;
+            }
+        }
+    }
+    if (r == GS_OK) {
+        for (size_t j = 0; j < pm->cap; j++) {
+            pair_entry *e = &pm->tab[j];
+            if (!e->used || e->n_words == 0 || e->widx_cap != 0) continue;
+            if (pair_words_rehash(e, e->n_words) != GS_OK) { r = GS_ERR_NOMEM; break; }
+        }
+    }
+    for (int i = 0; i < nt; i++) pair_map_free(&tasks[i].map);
+    return r;
 }
 
 typedef struct {
@@ -857,6 +1168,7 @@ int gs_train_bpe(const uint8_t *input, size_t input_len,
     train_word *words = (train_word *)calloc(nwords ? nwords : 1u, sizeof(train_word));
     if (!words) { word_map_free(&wm); free(merges); free(sample_buf); return GS_ERR_NOMEM; }
     size_t wi_fill = 0;
+    uint64_t total_syms = 0;
     for (size_t i = 0; i < wm.cap; i++) {
         wmap_ent *e = &wm.tab[i];
         if (!e->used) continue;
@@ -870,6 +1182,7 @@ int gs_train_bpe(const uint8_t *input, size_t input_len,
         w->sym = (uint16_t *)malloc(sizeof(uint16_t) * (e->len ? e->len : 1u));
         if (!w->sym) { r = GS_ERR_NOMEM; goto cleanup_words; }
         for (uint32_t k = 0; k < e->len; k++) w->sym[k] = w->data[k];
+        total_syms += e->len;
         wi_fill++;
     }
     word_map_free(&wm);
@@ -879,12 +1192,15 @@ int gs_train_bpe(const uint8_t *input, size_t input_len,
     memset(&pm, 0, sizeof(pm));
     if (pair_map_init(&pm, 1u << 16) != GS_OK) { r = GS_ERR_NOMEM; goto cleanup_words; }
     uint32_t *affected = NULL; size_t an = 0, acap = 0;
-    for (uint32_t wi = 0; wi < nwords; wi++) {
-        if (add_word_pairs(&pm, &words[wi], wi, NULL, 0, &affected, &an, &acap) != GS_OK) {
+    {
+        /* Small word tables finish faster serially; only split the initial
+           pair count when there is at least one million symbols of work. */
+        int init_threads = (nwords >= 256 && total_syms >= (1u << 20))
+                               ? gs_train_threads(nwords) : 1;
+        if (build_initial_pairs(&pm, words, nwords, init_threads) != GS_OK) {
             r = GS_ERR_NOMEM; goto cleanup_pm;
         }
     }
-    an = 0;
 
     size_t max_pairs = 0;
     if (o.max_words > 0) {
@@ -1045,6 +1361,28 @@ int gs_train_bpe_to_dict(const char *name,
     return r;
 }
 
+typedef struct {
+    const gs_dict *d;
+    const uint8_t *heldout;
+    size_t len, chunk, begin, end;
+    uint64_t *hist;
+    int rc;
+} eval_task;
+
+static void eval_task_run(void *p) {
+    eval_task *t = (eval_task *)p;
+    for (size_t c = t->begin; c < t->end; c++) {
+        size_t off = c * t->chunk;
+        size_t clen = t->len - off < t->chunk ? t->len - off : t->chunk;
+        uint16_t *toks = NULL; size_t nt = 0;
+        int r = gs_encode_u16_alloc(t->d, t->heldout + off, clen, NULL, &toks, &nt);
+        if (r != GS_OK) { t->rc = r; return; }
+        for (size_t i = 0; i < nt; i++) t->hist[toks[i]]++;
+        free(toks);
+    }
+    t->rc = GS_OK;
+}
+
 int gs_eval_dict(const gs_dict *d, const uint8_t *heldout, size_t len,
                  gs_eval_result *out) {
     if (!d || !heldout || !out) return GS_ERR_INVALID;
@@ -1098,13 +1436,55 @@ int gs_eval_dict(const gs_dict *d, const uint8_t *heldout, size_t len,
 
     int r = GS_OK;
     size_t chunk = 1u << 20;
-    for (size_t off = 0; off < len; off += chunk) {
-        size_t clen = len - off < chunk ? len - off : chunk;
-        uint16_t *toks = NULL; size_t nt = 0;
-        r = gs_encode_u16_alloc(d, heldout + off, clen, NULL, &toks, &nt);
-        if (r != GS_OK) break;
-        for (size_t i = 0; i < nt; i++) hist[toks[i]]++;
-        free(toks);
+    size_t n_chunks = (len + chunk - 1u) / chunk;
+    /* Split only large, non-passthrough slices: two chunks per worker keeps
+       thread start-up small next to the encode work. */
+    int nthreads = 1;
+    if (!gs_is_passthrough(d) && n_chunks >= 4) {
+        nthreads = gs_train_threads(n_chunks / 2);
+        if (nthreads > 8) nthreads = 8;
+    }
+    if (nthreads <= 1) {
+        for (size_t off = 0; off < len; off += chunk) {
+            size_t clen = len - off < chunk ? len - off : chunk;
+            uint16_t *toks = NULL; size_t nt = 0;
+            r = gs_encode_u16_alloc(d, heldout + off, clen, NULL, &toks, &nt);
+            if (r != GS_OK) break;
+            for (size_t i = 0; i < nt; i++) hist[toks[i]]++;
+            free(toks);
+        }
+    } else {
+        eval_task tasks[GS_TRAIN_MAX_THREADS];
+        gs_work works[GS_TRAIN_MAX_THREADS];
+        uint64_t *hists[GS_TRAIN_MAX_THREADS];
+        memset(tasks, 0, sizeof(tasks));
+        memset(hists, 0, sizeof(hists));
+        int started = 0;
+        for (int i = 0; i < nthreads; i++) {
+            size_t b = n_chunks * (size_t)i / (size_t)nthreads;
+            size_t e2 = n_chunks * (size_t)(i + 1) / (size_t)nthreads;
+            tasks[i].d = d;
+            tasks[i].heldout = heldout;
+            tasks[i].len = len;
+            tasks[i].chunk = chunk;
+            tasks[i].begin = b;
+            tasks[i].end = e2;
+            tasks[i].rc = GS_OK;
+            tasks[i].hist = (uint64_t *)calloc(vocab ? vocab : 1u, sizeof(uint64_t));
+            if (!tasks[i].hist) { r = GS_ERR_NOMEM; break; }
+            hists[i] = tasks[i].hist;
+            works[i].run = eval_task_run;
+            works[i].arg = &tasks[i];
+            started++;
+        }
+        if (r == GS_OK) {
+            gs_work_run(works, started);
+            for (int i = 0; i < started; i++) {
+                if (tasks[i].rc != GS_OK) { r = tasks[i].rc; break; }
+                for (uint32_t id = 0; id < vocab; id++) hist[id] += tasks[i].hist[id];
+            }
+        }
+        for (int i = 0; i < started; i++) free(hists[i]);
     }
     if (r != GS_OK) { free(rank); free(hist); return r; }
 
