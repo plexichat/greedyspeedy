@@ -7,8 +7,9 @@ loaded from the `GSDC` binary format.
 
 ## Features
 
-- Greedy Aho-Corasick tokenisation with a two-lane walker, dense hot rows,
-  a double-array trie for cold states, and a compact sparse fallback.
+- Greedy Aho-Corasick tokenisation with a two-lane walker, a branchless
+  CMOV lane step on x86-64, dense hot rows, a double-array trie for cold
+  states, and a compact sparse fallback.
 - Alternative token-cover strategies: backtracking, minimal-token,
   frequency-weighted, context-weighted, and beam search.
 - AVX2 and scalar detokenisation kernels selected at run time. Each token has a
@@ -19,6 +20,11 @@ loaded from the `GSDC` binary format.
   canonical `GSDC` serialisation with a trailing SHA-256 integrity hash.
 - BPE training with GPT-2 or whitespace pretokenisation, optional stride
   sampling, word caps, and held-out evaluation.
+- Worker threads for large training and evaluation inputs. `GS_TRAIN_THREADS`
+  caps the worker count (1 = serial; default: online CPUs up to 8). Results
+  do not depend on the thread count.
+- Command-line tool for training, metadata, hashing, encoding, decoding,
+  packing, unpacking, evaluation, and `-` stdin/stdout pipelines.
 - Immutable dictionaries are safe for concurrent encode/decode/hash calls.
   Lazy caches (automaton and rank-slot table) are built under a spin lock.
 
@@ -28,9 +34,10 @@ Requirements: a C11 compiler (`gcc` or `clang`), `make` on POSIX or
 `mingw32-make` on Windows, or CMake 3.16+.
 
 ```sh
-make                 # builds gs_cli, test_gs, and gs_bench
-make test            # runs the unit tests (1003 checks)
-make bench           # builds gs_bench only
+make                 # builds gs_cli, test_gs, gs_bench, and gs_mbs
+make test            # runs the unit tests (1041 checks)
+make bench           # builds gs_bench and gs_mbs
+make fuzz-smoke      # runs the deterministic mutation smoke tests
 make clean
 ```
 
@@ -40,7 +47,23 @@ With CMake (MSVC, MinGW GCC, and Clang are supported):
 cmake -S . -B build
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
+cmake --install build --config Release --prefix /usr/local
 ```
+
+CMake options:
+
+- `-DBUILD_SHARED_LIBS=ON` builds `libgreedyspeedy` as a shared library.
+  Windows builds use `WINDOWS_EXPORT_ALL_SYMBOLS`.
+- `-DGS_BUILD_FUZZERS=ON` builds the Clang libFuzzer targets `fuzz_dict`,
+  `fuzz_pack`, and `fuzz_decode`. It is Clang only; the fuzz targets link a
+  copy of the library compiled with coverage and sanitizer flags.
+
+The install step installs `greedyspeedy.h`, the library, `gs_cli`, `gs_mbs`,
+a CMake package (`find_package(greedyspeedy 1.1 CONFIG)`, target
+`greedyspeedy::greedyspeedy`), and `greedyspeedy.pc` for pkg-config. The
+pkg-config file uses `${pcfiledir}` so the install prefix can move.
+
+Python 3 is needed only for `bench/run_bench.py`.
 
 With Clang:
 
@@ -54,6 +77,9 @@ the CPU supports it and falls back to the scalar loop otherwise.
 ## Command-line tool
 
 ```sh
+./gs_cli --help
+./gs_cli --version
+
 # Train a dictionary and serialise it to GSDC.
 ./gs_cli train corpus.txt 16384 --pretok gpt2 --out dict.gsdc
 
@@ -61,13 +87,32 @@ the CPU supports it and falls back to the scalar loop otherwise.
 ./gs_cli dict.gsdc info
 ./gs_cli dict.gsdc hash
 
-# Encode a file to space-separated u16 token ids, and decode it back.
+# Encode a file to decimal token ids, and decode it back.
 ./gs_cli dict.gsdc encode input.bin > tokens.txt
 ./gs_cli dict.gsdc decode tokens.txt > output.bin
 
-# Fused encode + auto-mode pack to a packed stream.
-./gs_cli dict.gsdc pack input.bin packed.bin
+# Encode with another strategy, and decode it again.
+./gs_cli dict.gsdc encode input.bin --strategy beam --beam 4 > tokens.txt
+./gs_cli dict.gsdc decode tokens.txt > output.bin
+
+# Fused encode + pack, then read the packed stream both ways.
+./gs_cli dict.gsdc pack input.bin packed.bin --mode auto
+./gs_cli dict.gsdc unpack packed.bin > tokens.txt
+./gs_cli dict.gsdc decode-packed packed.bin > output.bin
+
+# Score the dictionary on held-out bytes.
+./gs_cli dict.gsdc eval input.bin
+
+# Use `-` for stdin or stdout; binary streams pass through unchanged.
+cat input.bin | ./gs_cli dict.gsdc encode - > tokens.txt
 ```
+
+`encode` accepts `--strategy greedy|backtrack|minimal|weighted|context|beam`,
+`--lookahead N`, and `--beam N`. `pack` accepts
+`--mode auto|full|byte|delta|bitpack|ranked`. `--version` prints
+`greedyspeedy 1.1.0`. `train --out -` writes the GSDC bytes to stdout and
+sends the summary line to stderr. `decode` accepts only decimal token ids
+separated by whitespace.
 
 Training options: `--pretok gpt2|ws`, `--max-words N`, `--sample-bytes N`,
 `--eval-heldout N`, and `--out dict.gsdc`. Sampling works in whole 1 MiB
@@ -75,7 +120,10 @@ blocks; a `--sample-bytes` value below one block can select no input.
 
 ## Library API
 
-Include `include/greedyspeedy.h` and link `libgreedyspeedy.a`.
+Include `include/greedyspeedy.h` and link `libgreedyspeedy` (static by
+default, shared with `BUILD_SHARED_LIBS=ON`). The macros `GS_VERSION_MAJOR`,
+`GS_VERSION_MINOR`, `GS_VERSION_PATCH`, and `GS_VERSION_STRING` give the
+library version.
 
 - Dictionary lifetime and construction: `gs_dict_from_bytes`,
   `gs_dict_from_bytes_no_ac`, `gs_dict_from_tokens`,
@@ -96,7 +144,12 @@ Include `include/greedyspeedy.h` and link `libgreedyspeedy.a`.
   overlapping batch stores.
 - Packing: `gs_pack_u16`, `gs_unpack_u16`.
 - Training and evaluation: `gs_train_bpe`, `gs_train_bpe_to_dict`,
-  `gs_eval_dict`, `gs_train_result_free`.
+  `gs_eval_dict`, `gs_train_result_free`. Large inputs use worker threads:
+  the initial pair count (at least 256 words and 1,048,576 word symbols),
+  chunked word counting (samples of at least 8 MiB), and evaluation encoding
+  of 1 MiB chunks (non-passthrough dictionaries with at least 4 chunks).
+  `GS_TRAIN_THREADS=N` caps the worker count; `1` forces serial execution.
+  Outputs are identical for every thread count.
 - Utilities: `gs_sha256`, `gs_last_error`, `gs_set_error`, `gs_build_ac`.
 
 All allocation-returning APIs return buffers owned by the caller and released
@@ -118,13 +171,15 @@ All multi-byte integers are little-endian. The file layout is:
 | merges | variable | `vocab_size - 256` records of three ULEB128 values: priority, token_a, token_b |
 | manifest_len | 4 | manifest JSON length |
 | manifest | `manifest_len` | JSON metadata; `name`, `vocab_size`, and `merge_count` must match |
-| zdict_len | 4 | optional entropy dictionary length (at most 1 MiB) |
-| zdict | `zdict_len` | optional entropy dictionary bytes |
+| zdict_len | 4 | optional opaque metadata length (at most 1 MiB) |
+| zdict | `zdict_len` | optional opaque metadata; preserved, covered by the hash, not read by encode, decode, pack, or training |
 | sha256 | 32 | SHA-256 of all preceding bytes |
 
 Token ids `0..255` are the single bytes `0x00..0xFF`. Merge `i` creates token
 id `256 + i`; its bytes are `token_a || token_b` of an earlier token/merge.
-The token table is rebuilt deterministically from the merge list.
+The token table is rebuilt deterministically from the merge list. `zdict` is
+reserved for opaque metadata: the library keeps it through load and write,
+includes it in the hash, and does not interpret it.
 
 Packed token streams start with one mode byte:
 
@@ -141,9 +196,22 @@ Mode byte `0xff` selects automatically in `gs_pack_u16` and
 
 ## Tests and parity
 
-- `test_gs` runs 1003 checks covering dictionary construction, validation,
+- `test_gs` runs 1041 checks covering dictionary construction, validation,
   serialisation and hashes, encode/decode round trips, all strategies, all pack
-  modes, training, evaluation, threading, and error paths.
+  modes, training, evaluation, threading, parallel training and evaluation
+  parity, `zdict` metadata preservation, and error paths.
+- `make fuzz-smoke` runs deterministic mutation smoke tests over the GSDC
+  loader (301 inputs), packed-stream unpackers (1505 inputs), and decode paths
+  (1505 inputs), starting from the seeds in `fuzz/seeds/`.
+- CI (`.github/workflows/ci.yml`) runs:
+  - Make with GCC and Clang on Ubuntu: build, unit tests, fuzz smoke, and a
+    CLI round trip (including `train --out -` and malformed token input).
+  - CMake on Ubuntu, Windows, and macOS: build, unit tests, and install. On
+    Ubuntu it also builds and tests the shared library, builds and runs an
+    installed-package consumer, and checks pkg-config.
+  - An ASan/UBSan build on Ubuntu: unit tests with leak detection and the
+    fuzz smoke target (`test_gs` and `fuzz-smoke`).
+  - Clang libFuzzer runs for `fuzz_dict`, `fuzz_pack`, and `fuzz_decode`.
 - Parity checks passed:
   - 238 combinations of two dictionaries, seven inputs, seven strategy settings,
     and pack modes produced byte-identical token lists and packed streams.
@@ -152,6 +220,9 @@ Mode byte `0xff` selects automatically in `gs_pack_u16` and
     trained dictionaries.
   - Benchmark runs verified token counts, packed sizes, and packed mode bytes
     for all 10 encode combinations and 50 decode combinations.
+  - The unit suite compares serial and parallel training and evaluation:
+    pair counting (more than 1M word symbols), chunked word counting with a
+    word cap (more than 8 MiB), and evaluation encoding (more than 3 MiB).
 
 ## Benchmarks
 
@@ -165,7 +236,26 @@ the fastest block. Each table value is the best block over 16 pinned runs.
 `QueryThreadCycleTime` (lower is better). `MB/s` is absolute throughput from
 `QueryPerformanceCounter` wall-clock time, where 1 MB = 1,000,000 bytes (higher
 is better). Absolute MB/s depends on the CPU clock; cycles/byte does not. Token
-counts, decoded bytes, and packed mode bytes were checked in every run.
+counts, decoded bytes, and packed mode bytes were checked in every run. The
+greedy encode table predates the x86-64 CMOV lane step and was not remeasured.
+
+The harness is in the repository. `bench/gs_mbs.c` is the single-thread
+benchmark; it prints the fastest of four timed blocks for encode, packed
+decode, and u16 decode, and checks unpack and decode round trips.
+`bench/run_bench.py` runs each case repeatedly, checks that token count,
+packed size, and pack mode stay constant, and reports the best values. Build
+it with `make bench` and run, for example:
+
+```sh
+python3 bench/run_bench.py --runs 16 \
+  --case code16 code16.gsdc enwik300k.bin 100 400 \
+  --case code16 code16.gsdc code_sample.txt 40 150
+```
+
+The script sets `GS_AFF=0x1` by default, which pins the process to CPU 0 on
+Windows; `--affinity ""` disables pinning. On non-Windows systems core cycles
+are not available, so `Cycles/byte` prints `n/a` and `MB/s` uses the monotonic
+clock.
 
 Inputs: `enwik` = 300,000 B text, `code` = 886,879 B source sample,
 `he` = 148,935 B, `ar` = 426,800 B, `req` = 674 B request text.
@@ -211,12 +301,20 @@ wall time includes allocator cost and is not listed here.
 
 ## Repository layout
 
-- `include/greedyspeedy.h` - public C API.
+- `include/greedyspeedy.h` - public C API and version macros.
 - `src/` - library sources: dictionary, Aho-Corasick, packing, decode, training,
   SHA-256, Unicode tables, and embedded rank tables.
 - `tools/gs_cli.c` - command-line utility.
 - `bench/gs_bench.c` - portable encode benchmark (`gs_bench <dict> <input> <iters> [strategy lookahead beam]`).
+- `bench/gs_mbs.c`, `bench/run_bench.py` - single-core cycles/byte and MB/s
+  harness used for the tables above.
+- `fuzz/` - libFuzzer targets (`fuzz_dict.c`, `fuzz_pack.c`, `fuzz_decode.c`),
+  shared helpers, the standalone mutation driver, and seed inputs in
+  `fuzz/seeds/`.
 - `tests/test_gs.c` - self-contained test suite.
+- `cmake/greedyspeedyConfig.cmake.in`, `greedyspeedy.pc.in` - CMake package
+  config and pkg-config templates.
+- `.github/workflows/ci.yml` - CI workflow.
 - `data/` - source head and tail rank-table binaries for the tables embedded
   in `src/rank_data.c`.
 
