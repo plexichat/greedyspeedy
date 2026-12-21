@@ -376,3 +376,26 @@ distinct requests give. Use many different chunks (`gs_bench_chunks`).
 ## License
 
 Apache License 2.0. See `LICENSE`.
+
+## Rust bindings
+
+The repository also contains a Rust crate (`Cargo.toml`, `build.rs`,
+`src/lib.rs`, `src/sys.rs`) exposing the safe API and raw C ABI.  The C
+sources are compiled automatically by `cc`; no system library install is
+required.
+
+```toml
+greedyspeedy = { git = "https://github.com/plexichat/greedyspeedy" }
+```
+
+```rust
+use greedyspeedy::{Dict, TokenizeOptions};
+
+let dict = Dict::passthrough()?;
+let tokens = dict.encode_u16(b"hello", TokenizeOptions::default())?;
+assert_eq!(dict.decode_u16(&tokens, 0)?, b"hello");
+# Ok::<(), greedyspeedy::Error>(())
+```
+
+Run `cargo test` for the Rust API tests.  `sys` exposes the raw C symbols for
+entry points not yet wrapped.

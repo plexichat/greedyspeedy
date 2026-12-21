@@ -14,3 +14,5 @@
 /fuzz_decode
 /fuzz_diff
 /gs_bench_chunks
+/target/
+Cargo.lock

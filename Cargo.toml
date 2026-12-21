@@ -1,0 +1,19 @@
+[package]
+name = "greedyspeedy"
+version = "1.1.0"
+edition = "2021"
+rust-version = "1.70"
+license = "Apache-2.0"
+description = "Rust bindings for the greedyspeedy C11 BPE tokenizer, detokenizer and trainer"
+repository = "https://github.com/plexichat/greedyspeedy"
+readme = "README.md"
+keywords = ["bpe", "tokenizer", "compression", "nlp"]
+categories = ["compression", "text-processing", "ffi"]
+links = "greedyspeedy"
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[build-dependencies]
+cc = "1"
