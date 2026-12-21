@@ -67,7 +67,7 @@ typedef struct {
     size_t arena_len;
 
     uint8_t *token_lens;   /* min(len,255) per token id */
-    uint8_t *slot_table;   /* 16-byte decode slots per token id */
+    uint8_t *slot_table;   /* 65536 padded 16-byte decode slots per token id */
     uint32_t *inline4;     /* first 4 bytes LE */
     int base_identity;
 

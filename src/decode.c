@@ -27,23 +27,20 @@ static const gs_rank_slots *get_rank_slots(const gs_dict *d) {
         for (size_t r = 0; r < 65536u; r++) {
             if ((size_t)inv[r] < vocab) rank_count = r + 1u;
         }
-        size_t ranks = rank_count + 1u; /* +1 poison guard slot */
-        size_t slot_bytes = ranks * 16u;
-        uint8_t *blob = (uint8_t *)calloc(slot_bytes + ranks * 2u, 1);
+        /* Padded to every u16 rank: unused ranks carry length 255. */
+        size_t slot_bytes = (size_t)65536u * 16u;
+        uint8_t *blob = (uint8_t *)calloc(slot_bytes + (size_t)65536u * 2u, 1);
         rs = (gs_rank_slots *)malloc(sizeof(gs_rank_slots));
         if (!blob || !rs) { free(blob); free(rs); rs = NULL; }
         else {
+            for (size_t r = 0; r < 65536u; r++) blob[r * 16u + 15u] = 255u;
             for (size_t r = 0; r < rank_count; r++) {
                 uint16_t id = inv[r];
                 gs_wr16(blob + slot_bytes + r * 2u, id);
                 if ((size_t)id < vocab) {
                     memcpy(blob + r * 16u, d->slot_table + (size_t)id * 16u, 16u);
-                } else {
-                    blob[r * 16u + 15u] = 255u;
                 }
             }
-            /* Defensive guard slot */
-            blob[rank_count * 16u + 15u] = 255u;
             rs->blob = blob;
             rs->slot_bytes = slot_bytes;
             rs->rank_count = rank_count;
@@ -304,19 +301,17 @@ static GS_NOINLINE int decode_slots_tail(const uint8_t *GS_RESTRICT slots,
     return r;
 }
 
-/* Decodes 8 tokens per batch from 16-byte slot entries.  `slots` is indexed
- * either by raw token id (raw_ids == NULL, bound = vocab) or by rank
- * (raw_ids maps rank -> raw token id, bound = rank_count).  Stores write up
- * to 16 bytes with overlap; callers guarantee 16 bytes of tail headroom. */
+/* Decodes 8 tokens per batch from padded 16-byte slot entries.  `slots` is
+ * indexed either by raw token id (raw_ids == NULL) or by rank; every u16
+ * index is valid.  Unused slots carry length 255, so invalid ids and long
+ * tokens fall into the checked tail.  Stores write up to 16 bytes with
+ * overlap; callers guarantee 16 bytes of tail headroom. */
 static int decode_slots_scalar_loop(const uint8_t *GS_RESTRICT slots,
                                     const uint8_t *GS_RESTRICT raw_ids, size_t rank_count,
                                     const gs_dict *GS_RESTRICT d,
                                     const uint8_t *GS_RESTRICT tid_ptr, size_t num_tokens,
                                     uint8_t *GS_RESTRICT out_ptr, size_t limit) {
-    const int ranked = (raw_ids != NULL);
-    const size_t vocab = d->vocab_size;
-    const size_t bound = ranked ? rank_count : vocab;
-
+    (void)raw_ids; (void)rank_count; (void)d;
     size_t pos = 0;
     size_t i = 0;
     for (;;) {
@@ -329,14 +324,6 @@ static int decode_slots_scalar_loop(const uint8_t *GS_RESTRICT slots,
             size_t id5 = gs_rd16(tid_ptr + (i + 5u) * 2u);
             size_t id6 = gs_rd16(tid_ptr + (i + 6u) * 2u);
             size_t id7 = gs_rd16(tid_ptr + (i + 7u) * 2u);
-
-            size_t m01 = id0 > id1 ? id0 : id1;
-            size_t m23 = id2 > id3 ? id2 : id3;
-            size_t m45 = id4 > id5 ? id4 : id5;
-            size_t m67 = id6 > id7 ? id6 : id7;
-            size_t m03 = m01 > m23 ? m01 : m23;
-            size_t m47 = m45 > m67 ? m45 : m67;
-            if (GS_UNLIKELY((m03 > m47 ? m03 : m47) >= bound)) break;
 
             const uint8_t *s0 = slots + id0 * 16u;
             const uint8_t *s1 = slots + id1 * 16u;
@@ -357,27 +344,31 @@ static int decode_slots_scalar_loop(const uint8_t *GS_RESTRICT slots,
             size_t l7 = s7[15];
 
             size_t lens_or = l0 | l1 | l2 | l3 | l4 | l5 | l6 | l7;
-            size_t sum = (l0 + l1) + (l2 + l3) + (l4 + l5) + (l6 + l7);
+            size_t l01 = l0 + l1, l23 = l2 + l3, l45 = l4 + l5, l67 = l6 + l7;
+            size_t l03 = l01 + l23, l47 = l45 + l67;
+            size_t sum = l03 + l47;
             if (GS_LIKELY(lens_or <= 15u && pos + sum <= limit)) {
                 uint8_t *p = out_ptr + pos;
+                size_t o1 = l0, o2 = l01, o3 = l01 + l2, o4 = l03,
+                       o5 = l03 + l4, o6 = l03 + l45, o7 = l03 + l45 + l6;
                 if (lens_or <= 8u) {
-                    gs_wr64(p, gs_rd64(s0)); p += l0;
-                    gs_wr64(p, gs_rd64(s1)); p += l1;
-                    gs_wr64(p, gs_rd64(s2)); p += l2;
-                    gs_wr64(p, gs_rd64(s3)); p += l3;
-                    gs_wr64(p, gs_rd64(s4)); p += l4;
-                    gs_wr64(p, gs_rd64(s5)); p += l5;
-                    gs_wr64(p, gs_rd64(s6)); p += l6;
-                    gs_wr64(p, gs_rd64(s7));
+                    gs_wr64(p + 0, gs_rd64(s0));
+                    gs_wr64(p + o1, gs_rd64(s1));
+                    gs_wr64(p + o2, gs_rd64(s2));
+                    gs_wr64(p + o3, gs_rd64(s3));
+                    gs_wr64(p + o4, gs_rd64(s4));
+                    gs_wr64(p + o5, gs_rd64(s5));
+                    gs_wr64(p + o6, gs_rd64(s6));
+                    gs_wr64(p + o7, gs_rd64(s7));
                 } else {
-                    gs_wr64(p, gs_rd64(s0)); gs_wr64(p + 8u, gs_rd64(s0 + 8u)); p += l0;
-                    gs_wr64(p, gs_rd64(s1)); gs_wr64(p + 8u, gs_rd64(s1 + 8u)); p += l1;
-                    gs_wr64(p, gs_rd64(s2)); gs_wr64(p + 8u, gs_rd64(s2 + 8u)); p += l2;
-                    gs_wr64(p, gs_rd64(s3)); gs_wr64(p + 8u, gs_rd64(s3 + 8u)); p += l3;
-                    gs_wr64(p, gs_rd64(s4)); gs_wr64(p + 8u, gs_rd64(s4 + 8u)); p += l4;
-                    gs_wr64(p, gs_rd64(s5)); gs_wr64(p + 8u, gs_rd64(s5 + 8u)); p += l5;
-                    gs_wr64(p, gs_rd64(s6)); gs_wr64(p + 8u, gs_rd64(s6 + 8u)); p += l6;
-                    gs_wr64(p, gs_rd64(s7)); gs_wr64(p + 8u, gs_rd64(s7 + 8u));
+                    gs_wr64(p + 0, gs_rd64(s0)); gs_wr64(p + 8u, gs_rd64(s0 + 8u));
+                    gs_wr64(p + o1, gs_rd64(s1)); gs_wr64(p + o1 + 8u, gs_rd64(s1 + 8u));
+                    gs_wr64(p + o2, gs_rd64(s2)); gs_wr64(p + o2 + 8u, gs_rd64(s2 + 8u));
+                    gs_wr64(p + o3, gs_rd64(s3)); gs_wr64(p + o3 + 8u, gs_rd64(s3 + 8u));
+                    gs_wr64(p + o4, gs_rd64(s4)); gs_wr64(p + o4 + 8u, gs_rd64(s4 + 8u));
+                    gs_wr64(p + o5, gs_rd64(s5)); gs_wr64(p + o5 + 8u, gs_rd64(s5 + 8u));
+                    gs_wr64(p + o6, gs_rd64(s6)); gs_wr64(p + o6 + 8u, gs_rd64(s6 + 8u));
+                    gs_wr64(p + o7, gs_rd64(s7)); gs_wr64(p + o7 + 8u, gs_rd64(s7 + 8u));
                 }
                 pos += sum;
                 i += 8u;
@@ -403,9 +394,6 @@ static GS_TARGET_AVX2 int decode_slots_avx2_loop(const uint8_t *GS_RESTRICT slot
                                                  const uint8_t *GS_RESTRICT tid_ptr,
                                                  size_t num_tokens,
                                                  uint8_t *GS_RESTRICT out_ptr, size_t limit) {
-    const int ranked = (raw_ids != NULL);
-    const size_t vocab = d->vocab_size;
-    const size_t bound = ranked ? rank_count : vocab;
     const uint8_t *tp = tid_ptr;
     const uint8_t *tend = tid_ptr + num_tokens * 2u;
     uint8_t *op = out_ptr;
@@ -415,43 +403,33 @@ static GS_TARGET_AVX2 int decode_slots_avx2_loop(const uint8_t *GS_RESTRICT slot
 
     for (;;) {
         while (tp + 16u <= tend) {
-            size_t id0 = gs_rd16(tp + 0u);
-            size_t id1 = gs_rd16(tp + 2u);
-            size_t id2 = gs_rd16(tp + 4u);
-            size_t id3 = gs_rd16(tp + 6u);
-            size_t id4 = gs_rd16(tp + 8u);
-            size_t id5 = gs_rd16(tp + 10u);
-            size_t id6 = gs_rd16(tp + 12u);
-            size_t id7 = gs_rd16(tp + 14u);
-
-            size_t m01 = id0 > id1 ? id0 : id1;
-            size_t m23 = id2 > id3 ? id2 : id3;
-            size_t m45 = id4 > id5 ? id4 : id5;
-            size_t m67 = id6 > id7 ? id6 : id7;
-            size_t m03 = m01 > m23 ? m01 : m23;
-            size_t m47 = m45 > m67 ? m45 : m67;
-            if (GS_UNLIKELY((m03 > m47 ? m03 : m47) >= bound)) break;
-
-            __m128i s0 = _mm_loadu_si128((const __m128i *)(slots + id0 * 16u));
-            __m128i s1 = _mm_loadu_si128((const __m128i *)(slots + id1 * 16u));
-            __m128i s2 = _mm_loadu_si128((const __m128i *)(slots + id2 * 16u));
-            __m128i s3 = _mm_loadu_si128((const __m128i *)(slots + id3 * 16u));
-            __m128i s4 = _mm_loadu_si128((const __m128i *)(slots + id4 * 16u));
-            __m128i s5 = _mm_loadu_si128((const __m128i *)(slots + id5 * 16u));
-            __m128i s6 = _mm_loadu_si128((const __m128i *)(slots + id6 * 16u));
-            __m128i s7 = _mm_loadu_si128((const __m128i *)(slots + id7 * 16u));
-
-            size_t l0 = (uint8_t)_mm_extract_epi8(s0, 15);
-            size_t l1 = (uint8_t)_mm_extract_epi8(s1, 15);
-            size_t l2 = (uint8_t)_mm_extract_epi8(s2, 15);
-            size_t l3 = (uint8_t)_mm_extract_epi8(s3, 15);
-            size_t l4 = (uint8_t)_mm_extract_epi8(s4, 15);
-            size_t l5 = (uint8_t)_mm_extract_epi8(s5, 15);
-            size_t l6 = (uint8_t)_mm_extract_epi8(s6, 15);
-            size_t l7 = (uint8_t)_mm_extract_epi8(s7, 15);
-
+            uint64_t q0 = gs_rd64(tp + 0u), q1 = gs_rd64(tp + 8u);
+            size_t id0 = (uint16_t)q0, id1 = (uint16_t)(q0 >> 16);
+            size_t id2 = (uint16_t)(q0 >> 32), id3 = (uint16_t)(q0 >> 48);
+            size_t id4 = (uint16_t)q1, id5 = (uint16_t)(q1 >> 16);
+            size_t id6 = (uint16_t)(q1 >> 32), id7 = (uint16_t)(q1 >> 48);
+            const uint8_t *a0 = slots + id0 * 16u;
+            const uint8_t *a1 = slots + id1 * 16u;
+            const uint8_t *a2 = slots + id2 * 16u;
+            const uint8_t *a3 = slots + id3 * 16u;
+            const uint8_t *a4 = slots + id4 * 16u;
+            const uint8_t *a5 = slots + id5 * 16u;
+            const uint8_t *a6 = slots + id6 * 16u;
+            const uint8_t *a7 = slots + id7 * 16u;
+            __m128i s0 = _mm_loadu_si128((const __m128i *)a0);
+            __m128i s1 = _mm_loadu_si128((const __m128i *)a1);
+            __m128i s2 = _mm_loadu_si128((const __m128i *)a2);
+            __m128i s3 = _mm_loadu_si128((const __m128i *)a3);
+            __m128i s4 = _mm_loadu_si128((const __m128i *)a4);
+            __m128i s5 = _mm_loadu_si128((const __m128i *)a5);
+            __m128i s6 = _mm_loadu_si128((const __m128i *)a6);
+            __m128i s7 = _mm_loadu_si128((const __m128i *)a7);
+            size_t l0 = a0[15], l1 = a1[15], l2 = a2[15], l3 = a3[15];
+            size_t l4 = a4[15], l5 = a5[15], l6 = a6[15], l7 = a7[15];
             size_t lens_or = l0 | l1 | l2 | l3 | l4 | l5 | l6 | l7;
-            size_t sum = (l0 + l1) + (l2 + l3) + (l4 + l5) + (l6 + l7);
+            size_t l01 = l0 + l1, l23 = l2 + l3, l45 = l4 + l5, l67 = l6 + l7;
+            size_t l03 = l01 + l23, l47 = l45 + l67;
+            size_t sum = l03 + l47;
             if (GS_LIKELY(lens_or <= 15u && op + sum <= oend)) {
                 uint8_t *p = op;
                 if (lens_or <= 8u) {
@@ -462,7 +440,7 @@ static GS_TARGET_AVX2 int decode_slots_avx2_loop(const uint8_t *GS_RESTRICT slot
                     _mm_storel_epi64((__m128i *)p, s4); p += l4;
                     _mm_storel_epi64((__m128i *)p, s5); p += l5;
                     _mm_storel_epi64((__m128i *)p, s6); p += l6;
-                    _mm_storel_epi64((__m128i *)p, s7);
+                    _mm_storel_epi64((__m128i *)p, s7); p += l7;
                 } else {
                     _mm_storeu_si128((__m128i *)p, s0); p += l0;
                     _mm_storeu_si128((__m128i *)p, s1); p += l1;
@@ -471,9 +449,9 @@ static GS_TARGET_AVX2 int decode_slots_avx2_loop(const uint8_t *GS_RESTRICT slot
                     _mm_storeu_si128((__m128i *)p, s4); p += l4;
                     _mm_storeu_si128((__m128i *)p, s5); p += l5;
                     _mm_storeu_si128((__m128i *)p, s6); p += l6;
-                    _mm_storeu_si128((__m128i *)p, s7);
+                    _mm_storeu_si128((__m128i *)p, s7); p += l7;
                 }
-                op += sum;
+                op = p;
                 tp += 16u;
                 continue;
             }

@@ -168,7 +168,9 @@ static int build_descriptors_from_arena(gs_dict *d, uint8_t *arena, size_t arena
 
     d->descs = (gs_token_desc *)calloc(n ? n : 1, sizeof(gs_token_desc));
     d->token_lens = (uint8_t *)calloc(n ? n : 1, 1);
-    d->slot_table = (uint8_t *)calloc((size_t)(n ? n : 1) * 16u, 1);
+    /* Padded to every u16 id so the decode fast loop needs no bounds check;
+     * unused slots carry length 255 and fall into the checked tail path. */
+    d->slot_table = (uint8_t *)calloc((size_t)65536u * 16u, 1);
     d->inline4 = (uint32_t *)calloc(n ? n : 1, sizeof(uint32_t));
     if (!d->descs || !d->token_lens || !d->slot_table || !d->inline4) {
         free_vocab_fields(d);
@@ -235,6 +237,9 @@ static int build_descriptors_from_arena(gs_dict *d, uint8_t *arena, size_t arena
         size_t cp = len < 15 ? len : 15;
         if (cp) memcpy(slot, ts, cp);
         slot[15] = len <= 15 ? (uint8_t)len : 255;
+    }
+    for (uint32_t id = n; id < 65536u; id++) {
+        d->slot_table[(size_t)id * 16u + 15u] = 255u;
     }
 
     int base_ok = 1;
