@@ -1,0 +1,12 @@
+@GS_PC_PREFIX_LINE@
+exec_prefix=${prefix}
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: greedyspeedy
+Description: Self-contained C11 BPE tokenizer, detokenizer, and trainer
+URL: https://github.com/plexichat/greedyspeedy
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lgreedyspeedy
+Libs.private: @GS_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}
