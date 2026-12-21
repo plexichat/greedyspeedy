@@ -249,8 +249,8 @@ It never chooses bitpack or ranked; request those explicitly with `0x03` or
 ## Benchmarks
 
 All figures below are single-core measurements on an AMD Ryzen 5 5600X on
-Windows. The benchmark process has one thread, pinned to CPU 0 at highest
-priority. It was built with GCC 16.1.0 using `-O3 -std=c11`.
+Windows. The benchmark process has one thread, pinned to a single CPU core at
+highest priority. It was built with GCC 16.1.0 using `-O3 -std=c11`.
 
 Each process warms the CPU, runs four timed blocks per operation, and reports
 the fastest block. Each table value is the best block over 16 pinned runs.
@@ -258,10 +258,7 @@ the fastest block. Each table value is the best block over 16 pinned runs.
 `QueryThreadCycleTime` (lower is better). `MB/s` is absolute throughput from
 `QueryPerformanceCounter` wall-clock time, where 1 MB = 1,000,000 bytes (higher
 is better). Absolute MB/s depends on the CPU clock; cycles/byte does not. Token
-counts, decoded bytes, and packed mode bytes were checked in every run. The
-greedy encode table and detokenisation table predate the multi-lane walker
-and the current slot-table decode kernel, respectively, and were not
-remeasured.
+counts, decoded bytes, and packed mode bytes were checked in every run.
 
 The harness is in the repository. `bench/gs_mbs.c` is the single-thread
 benchmark; it prints the fastest of four timed blocks for encode, packed
@@ -289,16 +286,16 @@ Dictionaries: 16k and 32k BPE code vocabularies.
 
 | Dict | Input | Cycles/byte | MB/s |
 |---|---:|---:|---:|
-| code16 | enwik | 8.689 | 425.1 |
-| code16 | code | 7.411 | 496.9 |
-| code16 | he | 7.135 | 516.0 |
-| code16 | ar | 7.332 | 500.2 |
-| code16 | req | 8.019 | 452.7 |
-| code32 | enwik | 9.489 | 386.6 |
-| code32 | code | 7.396 | 494.6 |
-| code32 | he | 7.034 | 519.8 |
-| code32 | ar | 7.303 | 502.0 |
-| code32 | req | 9.142 | 404.0 |
+| code16 | enwik | 8.984 | 410.8 |
+| code16 | code | 7.656 | 481.4 |
+| code16 | he | 7.052 | 523.7 |
+| code16 | ar | 7.130 | 517.9 |
+| code16 | req | 6.951 | 532.0 |
+| code32 | enwik | 10.309 | 357.7 |
+| code32 | code | 8.188 | 447.5 |
+| code32 | he | 7.593 | 486.4 |
+| code32 | ar | 7.609 | 484.7 |
+| code32 | req | 7.869 | 470.1 |
 
 ### Detokenisation (auto pack mode)
 
@@ -307,16 +304,16 @@ tokens with `gs_decode_u16_into`. Both are zero-allocation APIs.
 
 | Dict | Input | Pack cycles/byte | Pack MB/s | u16 cycles/byte | u16 MB/s |
 |---|---:|---:|---:|---:|---:|
-| code16 | enwik | 0.899 | 4110.1 | 0.889 | 4146.4 |
-| code16 | code | 1.535 | 2400.7 | 1.514 | 2427.4 |
-| code16 | he | 1.631 | 2264.6 | 1.643 | 2240.8 |
-| code16 | ar | 1.559 | 2353.2 | 1.559 | 2356.4 |
-| code16 | req | 0.851 | 4341.4 | 0.849 | 4350.6 |
-| code32 | enwik | 0.883 | 4180.6 | 0.877 | 4205.9 |
-| code32 | code | 1.294 | 2839.4 | 1.278 | 2871.9 |
-| code32 | he | 1.190 | 3100.0 | 1.189 | 3095.3 |
-| code32 | ar | 1.167 | 3148.6 | 1.161 | 3166.7 |
-| code32 | req | 0.805 | 4594.7 | 0.793 | 4656.3 |
+| code16 | enwik | 1.105 | 3344.3 | 1.064 | 3469.2 |
+| code16 | code | 1.732 | 2133.2 | 1.661 | 2201.6 |
+| code16 | he | 1.800 | 2049.1 | 1.806 | 2013.3 |
+| code16 | ar | 1.729 | 2135.1 | 1.735 | 2124.0 |
+| code16 | req | 0.943 | 3919.1 | 1.022 | 3615.1 |
+| code32 | enwik | 1.181 | 3126.3 | 1.088 | 3390.2 |
+| code32 | code | 1.518 | 2432.2 | 1.505 | 2447.7 |
+| code32 | he | 1.281 | 2883.3 | 1.295 | 2852.0 |
+| code32 | ar | 1.333 | 2770.3 | 1.249 | 2951.9 |
+| code32 | req | 1.002 | 3693.3 | 1.008 | 3666.8 |
 
 The decode table uses the zero-allocation APIs (`gs_decode_packed_into`,
 `gs_decode_u16_into`). The allocation-returning wrappers (`gs_decode_tokens`,

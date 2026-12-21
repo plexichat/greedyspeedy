@@ -332,9 +332,9 @@ static int decode_slots_scalar_loop(const uint8_t *GS_RESTRICT slots,
     const uint8_t *oend = out_ptr + limit;
     for (;;) {
         while (tp + 8u <= tend) {
-            uint64_t w = gs_rd64(tp);
-            size_t id0 = (uint16_t)w, id1 = (uint16_t)(w >> 16);
-            size_t id2 = (uint16_t)(w >> 32), id3 = (uint16_t)(w >> 48);
+            uint32_t w0 = gs_rd32(tp), w1 = gs_rd32(tp + 4u);
+            size_t id0 = (uint16_t)w0, id1 = w0 >> 16;
+            size_t id2 = (uint16_t)w1, id3 = w1 >> 16;
             uint64_t q0 = gs_rd64(slots + id0 * GS_SLOT_BYTES);
             uint64_t q1 = gs_rd64(slots + id1 * GS_SLOT_BYTES);
             uint64_t q2 = gs_rd64(slots + id2 * GS_SLOT_BYTES);
