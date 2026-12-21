@@ -5,3 +5,10 @@
 /gs_cli
 /test_gs
 /gs_bench
+/gs_mbs
+/fuzz_dict_smoke
+/fuzz_pack_smoke
+/fuzz_decode_smoke
+/fuzz_dict
+/fuzz_pack
+/fuzz_decode
