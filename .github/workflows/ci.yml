@@ -21,7 +21,7 @@ jobs:
       matrix:
         cc: [gcc, clang]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build, test, and fuzz smoke
         run: |
           make CC=${{ matrix.cc }}
@@ -81,7 +81,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - name: Build
@@ -130,7 +130,7 @@ jobs:
     name: ASan and UBSan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build with sanitizers
         run: |
           make CC=gcc CFLAGS="-O1 -g -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-variable -Iinclude -Isrc -fsanitize=address,undefined -fno-omit-frame-pointer" LDFLAGS="-pthread -fsanitize=address,undefined" all tools fuzz_dict_smoke fuzz_pack_smoke fuzz_decode_smoke
@@ -144,11 +144,19 @@ jobs:
           ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./gs_cli train /tmp/fuzz_corpus.txt 1024 --out /tmp/fuzz_dict.gsdc > /dev/null
           ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./fuzz_diff /tmp/fuzz_dict.gsdc /tmp/fuzz_corpus.txt 100 5 > /dev/null
 
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run Rust tests
+        run: cargo test --verbose
+
   fuzz:
     name: libFuzzer
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build fuzzers
         run: |
           cmake -S . -B build-fuzz -DCMAKE_C_COMPILER=clang -DGS_BUILD_FUZZERS=ON \

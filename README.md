@@ -13,7 +13,11 @@ loaded from the `GSDC` binary format.
 - Alternative token-cover strategies: backtracking, minimal-token,
   frequency-weighted, context-weighted, and beam search.
 - AVX2 and scalar detokenisation kernels selected at run time. Each token has a
-  16-byte decode slot; eight tokens are decoded per batch.
+  16-byte decode slot; eight tokens are decoded per batch. The slot table is
+  padded to all 65536 u16 token ids, with unused slots marked by length 255, so
+  the fast loop needs no bounds check and invalid ids fall into the checked
+  tail. A loaded dictionary allocates a 1 MiB slot table; ranked dictionaries
+  also build a 1.125 MiB rank-slot cache lazily.
 - Packed token stream modes: auto, byte, full (u16 little-endian), delta,
   bitpack, and ranked.
 - In-memory dictionary construction from token arrays or merge tables, plus
@@ -193,7 +197,10 @@ Packed token streams start with one mode byte:
 | `0x10` | ranked: u16 rank values for dictionaries with a rank table |
 
 Mode byte `0xff` selects automatically in `gs_pack_u16` and
-`gs_encode_pack_u16`.
+`gs_encode_pack_u16`: it uses byte mode when every token id is at most 255,
+otherwise delta mode when delta coding is smaller than full, otherwise full.
+It never chooses bitpack or ranked; request those explicitly with `0x03` or
+`0x10`.
 
 ## Tests and parity
 
@@ -216,6 +223,7 @@ Mode byte `0xff` selects automatically in `gs_pack_u16` and
     smoke target, and a short `fuzz_diff` run (`test_gs`, `fuzz-smoke`,
     `fuzz_diff`).
   - Clang libFuzzer runs for `fuzz_dict`, `fuzz_pack`, and `fuzz_decode`.
+  - Rust bindings: `cargo test` on Ubuntu.
 - Parity checks passed:
   - 238 combinations of two dictionaries, seven inputs, seven strategy settings,
     and pack modes produced byte-identical token lists and packed streams.
@@ -245,7 +253,8 @@ the fastest block. Each table value is the best block over 16 pinned runs.
 `QueryPerformanceCounter` wall-clock time, where 1 MB = 1,000,000 bytes (higher
 is better). Absolute MB/s depends on the CPU clock; cycles/byte does not. Token
 counts, decoded bytes, and packed mode bytes were checked in every run. The
-greedy encode table predates the multi-lane walker and was not remeasured.
+greedy encode table and detokenisation table predate the multi-lane walker
+and padded-slot decode loop, respectively, and were not remeasured.
 
 The harness is in the repository. `bench/gs_mbs.c` is the single-thread
 benchmark; it prints the fastest of four timed blocks for encode, packed
@@ -370,8 +379,6 @@ distinct requests give. Use many different chunks (`gs_bench_chunks`).
 - `cmake/greedyspeedyConfig.cmake.in`, `greedyspeedy.pc.in` - CMake package
   config and pkg-config templates.
 - `.github/workflows/ci.yml` - CI workflow.
-- `data/` - source head and tail rank-table binaries for the tables embedded
-  in `src/rank_data.c`.
 
 ## License
 
@@ -397,5 +404,5 @@ assert_eq!(dict.decode_u16(&tokens, 0)?, b"hello");
 # Ok::<(), greedyspeedy::Error>(())
 ```
 
-Run `cargo test` for the Rust API tests.  `sys` exposes the raw C symbols for
-entry points not yet wrapped.
+Run `cargo test` for the Rust API tests; CI runs them on Ubuntu. `sys` exposes
+the raw C symbols for entry points not yet wrapped.

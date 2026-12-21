@@ -81,6 +81,7 @@ static void warm_cpu(void) {
     volatile unsigned long long x = 0;
     double t0 = stamp_now().ns;
     while (stamp_now().ns - t0 < 3e8) x++;
+    (void)x;
 }
 
 static uint8_t *read_file(const char *path, size_t *len) {
