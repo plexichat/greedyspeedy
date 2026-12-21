@@ -12,3 +12,5 @@
 /fuzz_dict
 /fuzz_pack
 /fuzz_decode
+/fuzz_diff
+/gs_bench_chunks

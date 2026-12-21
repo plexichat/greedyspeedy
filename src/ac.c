@@ -2,12 +2,19 @@
 #include <math.h>
 
 #define HOT_ROW_STRIDE 257u
-#define LANE_EMPTY_CHECK ((1ull << 24) - 1)
 #define LANE_BASE_LIMIT (1ull << 23)
 #define LANE_MAX_TOKEN_LEN 255u
-#define LANE_TAIL (LANE_MAX_TOKEN_LEN + 1u)
-#define LANE_MIN_INPUT (2u * 1024u)
-#define LANES 2u
+/* The lane walker is exact for any p < n, so it needs no safety tail: it is
+ * worthwhile from a few dozen bytes up. Smaller inputs use the sparse walker. */
+#define LANE_MIN_INPUT 64u
+/* Inputs this large use six lanes; smaller ones four (two below 160 bytes). */
+#ifndef GS_LANES6_MIN_INPUT
+#define GS_LANES6_MIN_INPUT (64u * 1024u)
+#endif
+/* Lanes used by the batched encoder (one chunk per lane). */
+#ifndef GS_BATCH_LANES
+#define GS_BATCH_LANES 4
+#endif
 
 typedef struct {
     uint32_t parent;
@@ -529,7 +536,19 @@ static int build_ac_from_dict(gs_dict *d, uint32_t hot_override) {
         if (r != GS_OK) { gs_ac_free(ac); return r; }
     }
 
-    /* Multi-lane cell table (single dependent load per byte) */
+    /* Multi-lane cell table (single dependent load per byte).
+     *
+     * One 64-bit cell per trie edge, addressed as cell[base(state) + byte]:
+     *   [0:15]  tag    low 16 bits of the owning row base. Empty cells hold
+     *                  (index - 256) & 0xffff, which no base able to address
+     *                  that cell (bases lie in [index-255, index]) can equal, so
+     *                  16 bits are enough to tell owners apart.
+     *   [16:31] token  deepest terminal token on the path to the target state
+     *   [32:40] delta  signed 9 bit, 1 - (depth(target) - len(token)): how far
+     *                  the cursor moves when the target dead-ends
+     *   [41:63] nbase  row base of the target state
+     * "Deepest terminal on the path" is a static property of a trie state, so
+     * the walker needs no dynamic best-match register. */
     if (ac->root2_valid && ac->alpha_size == 256 && ac->dat_base) {
         uint8_t *tl = (uint8_t *)calloc(65536u, 1);
         if (!tl) { gs_ac_free(ac); return GS_ERR_NOMEM; }
@@ -549,16 +568,39 @@ static int build_ac_from_dict(gs_dict *d, uint32_t hot_override) {
             bases[s] = b > 0 ? (uint32_t)b : 0u;
             if (bases[s] > max_base) max_base = bases[s];
         }
-        /* Shift all bases down by the root base (always 1) so the root row
-         * starts at offset 0.  The guard row at the end is the dead-end
-         * sentinel for states without outgoing trie edges. */
+        /* Bases are shifted down by the root base (always 1) so the root row
+         * starts at offset 0; the guard row is the dead-end sentinel. */
         uint64_t len = (uint64_t)max_base + 256u + 1u;
         if (lane_ok && len < LANE_BASE_LIMIT && bases[0] == 1u) {
             uint32_t guard = max_base + 255u;
-            uint64_t slen = (uint64_t)guard + 256u;
-            uint64_t *cell = (uint64_t *)gs_aligned_alloc_filled_u64((size_t)slen, LANE_EMPTY_CHECK << 40);
-            if (!cell) { free(bases); free(tl); gs_ac_free(ac); return GS_ERR_NOMEM; }
-            for (size_t s = 0; s < n_states; s++) {
+            size_t slen = (size_t)guard + 256u;
+            uint64_t *cell = (uint64_t *)gs_aligned_alloc(slen * sizeof(uint64_t), GS_HUGE_PAGE_ALIGN, 0);
+            uint32_t *dep = (uint32_t *)calloc(n_states, sizeof(uint32_t));
+            uint32_t *atok = (uint32_t *)calloc(n_states, sizeof(uint32_t));
+            uint32_t *alen = (uint32_t *)calloc(n_states, sizeof(uint32_t));
+            uint32_t *queue = (uint32_t *)malloc(n_states * sizeof(uint32_t));
+            uint8_t *used = (uint8_t *)calloc(slen, 1);
+            if (!cell || !dep || !atok || !alen || !queue || !used) {
+                gs_aligned_free(cell); free(dep); free(atok); free(alen); free(queue); free(used);
+                free(bases); free(tl); gs_ac_free(ac);
+                return GS_ERR_NOMEM;
+            }
+            size_t qh = 0, qt = 0;
+            queue[qt++] = 0;
+            while (qh < qt) {            /* BFS: trie depth + deepest terminal ancestor */
+                uint32_t s = queue[qh++];
+                for (uint32_t j = 0; j < trans_count[s]; j++) {
+                    uint32_t ns = (uint32_t)trans_data[trans_start[s] + j].next;
+                    uint32_t pt = ac->primary_term[ns];
+                    dep[ns] = dep[s] + 1u;
+                    if (pt) { atok[ns] = pt >> 16; alen[ns] = dep[ns]; }
+                    else    { atok[ns] = atok[s];  alen[ns] = alen[s]; }
+                    queue[qt++] = ns;
+                }
+            }
+            for (size_t i = 0; i < slen; i++) cell[i] = (uint64_t)((i - 256u) & 0xffffu);
+            int collide = 0;
+            for (size_t s = 0; s < n_states && !collide; s++) {
                 uint32_t b = bases[s];
                 if (!b) continue;
                 uint32_t sb = b - 1u;
@@ -566,19 +608,26 @@ static int build_ac_from_dict(gs_dict *d, uint32_t hot_override) {
                 for (uint32_t j = 0; j < cnt; j++) {
                     const gs_ac_trans *t = &trans_data[off + j];
                     uint32_t ns = (uint32_t)t->next;
-                    uint32_t nb = bases[ns];
-                    uint64_t next_base = nb ? (uint64_t)(nb - 1u) : (uint64_t)guard;
-                    uint32_t pt = ac->primary_term[ns];
-                    uint64_t term = pt != 0 ? 1ull : 0ull;
-                    uint64_t token = pt >> 16;
-                    cell[(size_t)sb + t->byte] = ((uint64_t)sb << 40) | (next_base << 17) | (term << 16) | token;
+                    size_t idx = (size_t)sb + t->byte;
+                    if (idx >= slen || used[idx]) { collide = 1; break; }
+                    used[idx] = 1;
+                    uint32_t back = dep[ns] - alen[ns];
+                    uint64_t delta = (uint64_t)(uint32_t)(1 - (int32_t)back) & 0x1ffu;
+                    uint64_t nb = bases[ns] ? (uint64_t)(bases[ns] - 1u) : (uint64_t)guard;
+                    cell[idx] = (uint64_t)(sb & 0xffffu) | ((uint64_t)atok[ns] << 16) |
+                                (delta << 32) | (nb << 41);
                 }
             }
-            ac->lane_cell = cell;
-            ac->lane_len = (size_t)slen;
-            ac->lane_root = 0;
-            ac->lane_tok_len = tl;
-            tl = NULL;
+            free(dep); free(atok); free(alen); free(queue); free(used);
+            if (collide) {
+                gs_aligned_free(cell);       /* overlapping rows: keep the sparse path */
+            } else {
+                ac->lane_cell = cell;
+                ac->lane_len = slen;
+                ac->lane_root = 0;
+                ac->lane_tok_len = tl;
+                tl = NULL;
+            }
         }
         free(bases);
         free(tl);
@@ -618,178 +667,175 @@ void gs_ac_free(gs_ac *ac) {
     free(ac);
 }
 
-/* ---------------- multi-lane greedy tokenizer ---------------- */
+/* ---------------- multi-lane greedy tokenizer ----------------
+ *
+ * Each lane walks the trie with one dependent load per step. A lane carries
+ * only (p, cp, w): the input cursor, the last cell taken (which describes the
+ * current state: its deepest terminal token and how far to rewind), and the
+ * output cursor. On a dead end the lane emits that token, rewinds, and takes
+ * the first edge of the next token in the same step ("fused restart"), so the
+ * select below is data-dependent but never branches.
+ *
+ * Lanes work on disjoint input regions. Greedy longest-match restarts at every
+ * token boundary, so a lane that starts mid-token falls into the true boundary
+ * sequence within a few tokens; the merge step finds that point.
+ *
+ * The 16-bit-tag compare feeds three conditional moves. Compilers turn the
+ * equivalent ternaries into unpredictable branches (measured: no speed-up at
+ * all with GCC 12), so on x86-64 GCC/Clang the select is spelled out. */
+
+#define GS_LANE_PAD (2u * LANE_MAX_TOKEN_LEN + 90u)
+/* State info for "at the root, nothing consumed": base 0 and delta = +1 (the
+ * same as every real root cell). delta must not be 0 here: the speculative
+ * dead-end load reads in[p + delta - 1], which for a fresh lane would be the
+ * byte before its first input byte. */
+#define GS_ROOT_CP (1ull << 32)
+
+#if defined(__GNUC__) && defined(__x86_64__) && !defined(GS_NO_ASM) && !defined(GS_SELECT_MASK)
+#define GS_SELECT3(c_, base_, r_, p_, d_, w_)                                        \
+    do {                                                                             \
+        uint64_t t1_, t2_;                                                           \
+        __asm__("lea 1(%[p]), %[t1]\n\t"                                             \
+                "add %[d], %[p]\n\t"                                                 \
+                "lea 2(%[w]), %[t2]\n\t"                                             \
+                "cmpw %w[b], %w[c]\n\t"                                              \
+                "cmove %[t1], %[p]\n\t"                                              \
+                "cmovne %[t2], %[w]\n\t"                                             \
+                "cmovne %[r], %[c]"                                                  \
+                : [p] "+&r"(p_), [w] "+&r"(w_), [c] "+&r"(c_), [t1] "=&r"(t1_), [t2] "=&r"(t2_) \
+                : [d] "r"(d_), [b] "r"(base_), [r] "r"(r_) : "cc");                  \
+    } while (0)
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(GS_SELECT_MASK)
+#define GS_SELECT3(c_, base_, r_, p_, d_, w_)                                        \
+    do {                                                                             \
+        int hit_ = ((uint16_t)(c_) == (uint16_t)(base_));                            \
+        (w_) += hit_ ? 0 : 2;                                                        \
+        (p_) = hit_ ? (p_) + 1 : (p_) + (d_);                                        \
+        (c_) = hit_ ? (c_) : (r_);                                                   \
+    } while (0)
+#else
+#define GS_SELECT3(c_, base_, r_, p_, d_, w_)                                        \
+    do {                                                                             \
+        uint64_t m_ = 0ull - (uint64_t)((uint16_t)(c_) == (uint16_t)(base_));        \
+        uintptr_t pp_ = (uintptr_t)(p_);                                             \
+        (p_) = (const uint8_t *)(((pp_ + 1u) & m_) | ((pp_ + (uintptr_t)(d_)) & ~m_)); \
+        (w_) += 2u & ~m_;                                                            \
+        (c_) = ((c_) & m_) | ((r_) & ~m_);                                           \
+    } while (0)
+#endif
 
 typedef struct {
-    size_t i;
-    size_t base;
-    uint64_t best;
-} gs_lane;
+    const uint8_t *p;      /* input cursor */
+    uint64_t cp;           /* last cell taken (state info), 0 = root */
+    uint8_t *w;            /* output cursor (bytes) */
+    const uint8_t *end;    /* stop at the first token boundary >= end */
+    const uint8_t *nend;   /* end of the input this lane may read */
+    uint8_t *wbase;        /* start of this lane's output */
+    size_t id;             /* caller tag (chunk index) */
+} gs_wlane;
 
-GS_ALWAYS_INLINE size_t lane_pos(const gs_lane *l) { return l->i; }
+#define GS_WSTEP(K)                                                                  \
+    do {                                                                             \
+        uint64_t base_ = cp##K >> 41;                                                \
+        uint64_t c_ = cells[base_ + *p##K];                                          \
+        gs_wr16(w##K, (uint16_t)(cp##K >> 16));                                      \
+        int64_t d_ = ((int64_t)(cp##K << 23)) >> 55;                                 \
+        uint64_t r_ = cells[p##K[d_ - 1]];                                           \
+        GS_SELECT3(c_, base_, r_, p##K, d_, w##K);                                   \
+        cp##K = c_;                                                                  \
+    } while (0)
+#define GS_WLD(K) const uint8_t *p##K = L##K->p, *e##K = L##K->end; \
+                  uint64_t cp##K = L##K->cp; uint8_t *w##K = L##K->w;
+#define GS_WST(K) L##K->p = p##K; L##K->cp = cp##K; L##K->w = w##K;
 
-GS_ALWAYS_INLINE gs_lane lane_at(size_t pos) {
-    gs_lane l;
-    l.i = pos;
-    l.base = 0;
-    l.best = ((uint64_t)pos) << 16;
-    return l;
+static GS_NOINLINE void wkern1(const uint64_t *GS_RESTRICT cells, gs_wlane *L0) {
+    GS_WLD(0)
+    do { GS_WSTEP(0); } while (p0 < e0);
+    GS_WST(0)
+}
+static GS_NOINLINE void wkern2(const uint64_t *GS_RESTRICT cells, gs_wlane *L0, gs_wlane *L1) {
+    GS_WLD(0) GS_WLD(1)
+    do { GS_WSTEP(0); GS_WSTEP(1); } while (p0 < e0 && p1 < e1);
+    GS_WST(0) GS_WST(1)
+}
+static GS_NOINLINE void wkern3(const uint64_t *GS_RESTRICT cells, gs_wlane *L0, gs_wlane *L1,
+                               gs_wlane *L2) {
+    GS_WLD(0) GS_WLD(1) GS_WLD(2)
+    do { GS_WSTEP(0); GS_WSTEP(1); GS_WSTEP(2); } while (p0 < e0 && p1 < e1 && p2 < e2);
+    GS_WST(0) GS_WST(1) GS_WST(2)
+}
+static GS_NOINLINE void wkern4(const uint64_t *GS_RESTRICT cells, gs_wlane *L0, gs_wlane *L1,
+                               gs_wlane *L2, gs_wlane *L3) {
+    GS_WLD(0) GS_WLD(1) GS_WLD(2) GS_WLD(3)
+    do { GS_WSTEP(0); GS_WSTEP(1); GS_WSTEP(2); GS_WSTEP(3); }
+    while (p0 < e0 && p1 < e1 && p2 < e2 && p3 < e3);
+    GS_WST(0) GS_WST(1) GS_WST(2) GS_WST(3)
+}
+static GS_NOINLINE void wkern5(const uint64_t *GS_RESTRICT cells, gs_wlane *L0, gs_wlane *L1,
+                               gs_wlane *L2, gs_wlane *L3, gs_wlane *L4) {
+    GS_WLD(0) GS_WLD(1) GS_WLD(2) GS_WLD(3) GS_WLD(4)
+    do { GS_WSTEP(0); GS_WSTEP(1); GS_WSTEP(2); GS_WSTEP(3); GS_WSTEP(4); }
+    while (p0 < e0 && p1 < e1 && p2 < e2 && p3 < e3 && p4 < e4);
+    GS_WST(0) GS_WST(1) GS_WST(2) GS_WST(3) GS_WST(4)
+}
+static GS_NOINLINE void wkern6(const uint64_t *GS_RESTRICT cells, gs_wlane *L0, gs_wlane *L1,
+                               gs_wlane *L2, gs_wlane *L3, gs_wlane *L4, gs_wlane *L5) {
+    GS_WLD(0) GS_WLD(1) GS_WLD(2) GS_WLD(3) GS_WLD(4) GS_WLD(5)
+    do { GS_WSTEP(0); GS_WSTEP(1); GS_WSTEP(2); GS_WSTEP(3); GS_WSTEP(4); GS_WSTEP(5); }
+    while (p0 < e0 && p1 < e1 && p2 < e2 && p3 < e3 && p4 < e4 && p5 < e5);
+    GS_WST(0) GS_WST(1) GS_WST(2) GS_WST(3) GS_WST(4) GS_WST(5)
 }
 
-GS_ALWAYS_INLINE int lane_step(gs_lane *l, const uint64_t *GS_RESTRICT cells,
-                               const uint8_t *GS_RESTRICT input,
-                               size_t n, uint16_t *tok) {
-    if (l->i < n) {
-        size_t byte = input[l->i];
-        uint64_t c = cells[l->base + byte];
-        if ((c >> 40) == l->base) {
-            l->i++;
-            l->base = (size_t)((c >> 17) & 0x7fffffull);
-            if (c & 0x10000ull) l->best = ((uint64_t)l->i << 16) | (c & 0xffffull);
-            return 0;
-        }
+#define GS_MAX_LANES 6
+
+/* Run the branch-free kernel for the active lanes until one reaches its end.
+ * Every active lane must have p < end on entry. */
+static void wkern_run(const uint64_t *cells, gs_wlane *L, const int *act, int na) {
+    switch (na) {
+    case 6: wkern6(cells, &L[act[0]], &L[act[1]], &L[act[2]], &L[act[3]], &L[act[4]], &L[act[5]]); break;
+    case 5: wkern5(cells, &L[act[0]], &L[act[1]], &L[act[2]], &L[act[3]], &L[act[4]]); break;
+    case 4: wkern4(cells, &L[act[0]], &L[act[1]], &L[act[2]], &L[act[3]]); break;
+    case 3: wkern3(cells, &L[act[0]], &L[act[1]], &L[act[2]]); break;
+    case 2: wkern2(cells, &L[act[0]], &L[act[1]]); break;
+    default: wkern1(cells, &L[act[0]]); break;
     }
-    l->i = (size_t)(l->best >> 16);
-    l->base = 0;
-    *tok = (uint16_t)(l->best & 0xffffull);
-    return 1;
 }
 
-/* Branch-free dead-end-fused step.  The root row is at cells[0..255]. */
-GS_ALWAYS_INLINE size_t lane_step_fast(gs_lane *l, const uint64_t *GS_RESTRICT cells,
-                                       const uint8_t *GS_RESTRICT input,
-                                       uint16_t *tok_out) {
-    size_t byte = input[l->i];
-    uint64_t c = cells[l->base + byte];
-    int hit = ((c >> 40) == l->base);
-
-    size_t token_end = (size_t)(l->best >> 16);
-    *tok_out = (uint16_t)(l->best & 0xffffull);
-    size_t rbyte = input[token_end];
-    uint64_t r = cells[rbyte];
-
-    size_t i_hit = l->i + 1u;
-    size_t base_hit = (size_t)((c >> 17) & 0x7fffffull);
-    uint64_t cand = ((uint64_t)i_hit << 16) | (c & 0xffffull);
-#if defined(__x86_64__) && defined(__GNUC__) && !defined(__ILP32__)
-    /* Keep the three miss selections on a single flags dependency. GCC
-     * otherwise emits unpredictable branches for equivalent ternaries. */
-    uint64_t best = l->best;
-    size_t miss = token_end + 1;
-    uint64_t fallback = (miss << 16) | (uint16_t)r;
-    uint64_t parent = c >> 40;
-    __asm__("test {$65536, %[cell]|%[cell], 65536}\n\t"
-            "cmovnz {%[cand], %[best]|%[best], %[cand]}\n\t"
-            "cmp {%[parent], %[base]|%[base], %[parent]}\n\t"
-            "cmovne {%[root], %[cell]|%[cell], %[root]}\n\t"
-            "cmovne {%[miss], %[pos]|%[pos], %[miss]}\n\t"
-            "cmovne {%[fallback], %[best]|%[best], %[fallback]}"
-            : [cell] "+&r"(c), [pos] "+&r"(i_hit), [best] "+&r"(best)
-            : [cand] "r"(cand), [parent] "r"(parent), [base] "r"(l->base),
-              [root] "r"(r), [miss] "r"(miss), [fallback] "r"(fallback)
-            : "cc");
-    l->i = i_hit;
-    l->base = (c >> 17) & 0x7fffffull;
-    l->best = best;
-#else
-    uint64_t term = 0ull - (uint64_t)((c & 0x10000ull) != 0);
-    uint64_t best_hit = (l->best & ~term) | (cand & term);
-
-    size_t i_miss = token_end + 1u;
-    size_t base_miss = (size_t)((r >> 17) & 0x7fffffull);
-    uint64_t best_miss = ((uint64_t)i_miss << 16) | (r & 0xffffull);
-
-    uint64_t m = 0ull - (uint64_t)hit;
-    l->i = (size_t)(((uint64_t)i_hit & m) | ((uint64_t)i_miss & ~m));
-    l->base = (size_t)(((uint64_t)base_hit & m) | ((uint64_t)base_miss & ~m));
-    l->best = (best_hit & m) | (best_miss & ~m);
-#endif
-    return (size_t)(!hit);
-}
-
-/*
- * Extracted plain non-inlined function so (i, base, best, w0, w1, stop0, stop1,
- * in_ptr, root_row) stay register-resident without spilling.
- */
-static GS_NOINLINE void lane_interleave(
-    const uint64_t *GS_RESTRICT cells,
-    const uint8_t *GS_RESTRICT input, size_t n,
-    uint16_t *w0_start, uint16_t *w1_start,
-    gs_lane *l0_out, gs_lane *l1_out,
-    uint16_t **w0_out, uint16_t **w1_out) {
-    size_t split1 = n / LANES;
-    size_t stop1 = (n > LANE_TAIL) ? (n - LANE_TAIL) : 0;
-    gs_lane l0 = lane_at(0);
-    gs_lane l1 = lane_at(split1);
-    uint16_t *w0 = w0_start;
-    uint16_t *w1 = w1_start;
-
+/* Bounds-checked scalar continuation: finish the lane at the first token
+ * boundary >= lane->end. Returns that boundary. */
+static const uint8_t *wlane_finish(const uint64_t *cells, gs_wlane *L) {
+    const uint8_t *p = L->p, *nend = L->nend, *lend = L->end;
+    uint64_t cp = L->cp;
+    uint8_t *w = L->w;
     for (;;) {
-        uint16_t t0, t1;
-        size_t e0 = lane_step_fast(&l0, cells, input, &t0);
-        gs_wr16((uint8_t *)w0, t0);
-        w0 += e0;
-        size_t e1 = lane_step_fast(&l1, cells, input, &t1);
-        gs_wr16((uint8_t *)w1, t1);
-        w1 += e1;
-        if (lane_pos(&l0) >= split1 || lane_pos(&l1) >= stop1) break;
-    }
-    while (!(l0.base == 0 && lane_pos(&l0) >= split1)) {
-        uint16_t tok;
-        if (lane_step(&l0, cells, input, n, &tok)) {
-            gs_wr16((uint8_t *)w0, tok);
-            w0++;
+        uint64_t base = cp >> 41;
+        if (base == 0 && p >= lend) break;
+        if (p < nend) {
+            uint64_t c = cells[base + *p];
+            if ((uint16_t)c == (uint16_t)base) { p++; cp = c; continue; }
         }
+        gs_wr16(w, (uint16_t)(cp >> 16));
+        w += 2;
+        p += (((int64_t)(cp << 23)) >> 55) - 1;
+        cp = GS_ROOT_CP;
     }
-    while (!(l1.base == 0 && lane_pos(&l1) >= n)) {
-        uint16_t tok;
-        if (lane_step(&l1, cells, input, n, &tok)) {
-            gs_wr16((uint8_t *)w1, tok);
-            w1++;
-        }
-    }
-    *l0_out = l0;
-    *l1_out = l1;
-    *w0_out = w0;
-    *w1_out = w1;
+    L->w = w;
+    return p;
 }
 
-static GS_NOINLINE void lane_interleave_chunks(
-    const uint64_t *GS_RESTRICT cells,
-    const uint8_t *GS_RESTRICT p0, const uint8_t *GS_RESTRICT p1, size_t n,
-    uint16_t *w0_start, uint16_t *w1_start,
-    size_t *c0_out, size_t *c1_out) {
-    gs_lane l0 = lane_at(0);
-    gs_lane l1 = lane_at(0);
-    uint16_t *w0 = w0_start;
-    uint16_t *w1 = w1_start;
-
+/* One greedy token starting at *pp (bounds-checked). */
+static uint16_t wwalk_one(const uint64_t *cells, const uint8_t *nend, const uint8_t **pp) {
+    const uint8_t *p = *pp;
+    uint64_t cp = GS_ROOT_CP;
     for (;;) {
-        uint16_t t0, t1;
-        size_t e0 = lane_step_fast(&l0, cells, p0, &t0);
-        gs_wr16((uint8_t *)w0, t0);
-        w0 += e0;
-        size_t e1 = lane_step_fast(&l1, cells, p1, &t1);
-        gs_wr16((uint8_t *)w1, t1);
-        w1 += e1;
-        if (lane_pos(&l0) >= n || lane_pos(&l1) >= n) break;
-    }
-    while (!(l0.base == 0 && lane_pos(&l0) >= n)) {
-        uint16_t tok;
-        if (lane_step(&l0, cells, p0, n, &tok)) {
-            gs_wr16((uint8_t *)w0, tok);
-            w0++;
+        uint64_t base = cp >> 41;
+        if (p < nend) {
+            uint64_t c = cells[base + *p];
+            if ((uint16_t)c == (uint16_t)base) { p++; cp = c; continue; }
         }
+        *pp = p + ((((int64_t)(cp << 23)) >> 55) - 1);
+        return (uint16_t)(cp >> 16);
     }
-    while (!(l1.base == 0 && lane_pos(&l1) >= n)) {
-        uint16_t tok;
-        if (lane_step(&l1, cells, p1, n, &tok)) {
-            gs_wr16((uint8_t *)w1, tok);
-            w1++;
-        }
-    }
-    *c0_out = (size_t)(w0 - w0_start);
-    *c1_out = (size_t)(w1 - w1_start);
 }
 
 static GS_THREAD_LOCAL uint16_t *g_lane_scratch = NULL;
@@ -806,107 +852,159 @@ static uint16_t *lane_scratch_get(size_t need) {
     return g_lane_scratch;
 }
 
-static void join_tokens(const gs_ac *ac, const uint8_t *input, size_t len,
-                        uint16_t *out, size_t *out_n, size_t dst_idx, size_t pos,
-                        const uint16_t *out1, size_t w1n, size_t q) {
-    /* Merge lane 1 into lane 0 output, aligning via lane_tok_len. */
-    const uint8_t *tok_len = ac->lane_tok_len;
-    const uint64_t *cells = ac->lane_cell;
-
-    size_t idx = 0;
-    while (pos <= len) {
-        while (q < pos) {
-            if (idx >= w1n) goto done;
-            q += tok_len[out1[idx++]];
-        }
-        if (q == pos) {
-            size_t rest = w1n - idx;
-            if (rest) {
-                memcpy(out + dst_idx, out1 + idx, rest * sizeof(uint16_t));
-                dst_idx += rest;
-            }
-            break;
-        }
-        gs_lane l = lane_at(pos);
-        uint16_t tok = 0;
-        while (!lane_step(&l, cells, input, len, &tok)) {}
-        gs_wr16((uint8_t *)(out + dst_idx), tok);
-        dst_idx++;
-        pos = lane_pos(&l);
-    }
-done:
-    *out_n = dst_idx;
+static int lane_count_for(size_t n) {
+    if (n >= (size_t)GS_LANES6_MIN_INPUT) return 6;
+    return n >= 160u ? 4 : 2;
 }
 
+/* Split one input over several lanes, then stitch the lane streams together.
+ * Returns 0 when the lane path does not apply (caller uses the sparse walker). */
 static GS_NOINLINE int greedy_lane_tokenise(const gs_ac *ac, const uint8_t *input, size_t len,
-                                uint16_t *out, size_t *out_n) {
-    if (!ac->lane_cell || !ac->lane_tok_len || len < LANE_MIN_INPUT)
-        return 0;
-    size_t split1 = len / LANES;
-    size_t stop1 = (len > LANE_TAIL) ? (len - LANE_TAIL) : 0;
-    if (stop1 <= split1) return 0;
+                                            uint16_t *out, size_t *out_n) {
+    if (!ac->lane_cell || !ac->lane_tok_len || len < LANE_MIN_INPUT) return 0;
+    const uint64_t *cells = ac->lane_cell;
+    const uint8_t *tl = ac->lane_tok_len;
+    const uint8_t *nend = input + len;
+    int NL = lane_count_for(len);
+    size_t seg = len / (size_t)NL;
+    size_t need = (len - seg) + (size_t)(NL - 1) * GS_LANE_PAD + 16u;
+    uint16_t *scr = lane_scratch_get(need);
+    if (!scr) return 0;
 
-    uint16_t *out1 = lane_scratch_get(len - split1);
-    if (!out1) return 0;
+    gs_wlane L[GS_MAX_LANES];
+    size_t st[GS_MAX_LANES];
+    const uint8_t *P[GS_MAX_LANES];
+    size_t cnt[GS_MAX_LANES];
+    for (int k = 0; k < NL; k++) {
+        st[k] = seg * (size_t)k;
+        L[k].p = input + st[k];
+        L[k].cp = GS_ROOT_CP;
+        L[k].end = (k == NL - 1) ? nend : input + seg * (size_t)(k + 1);
+        L[k].nend = nend;
+        L[k].wbase = (k == 0) ? (uint8_t *)out
+                              : (uint8_t *)(scr + (st[k] - seg) + (size_t)(k - 1) * GS_LANE_PAD);
+        L[k].w = L[k].wbase;
+        L[k].id = (size_t)k;
+    }
+    int act[GS_MAX_LANES], na = NL;
+    for (int k = 0; k < NL; k++) act[k] = k;
+    while (na) {
+        wkern_run(cells, L, act, na);
+        int m = 0;
+        for (int i = 0; i < na; i++) {
+            int k = act[i];
+            if (L[k].p >= L[k].end) {
+                P[k] = wlane_finish(cells, &L[k]);
+                cnt[k] = (size_t)(L[k].w - L[k].wbase) / 2u;
+            } else {
+                act[m++] = k;
+            }
+        }
+        na = m;
+    }
 
-    gs_lane l0, l1;
-    uint16_t *w0_end = NULL, *w1_end = NULL;
-    lane_interleave(ac->lane_cell, input, len,
-                    out, out1, &l0, &l1, &w0_end, &w1_end);
-
-    size_t dst_idx = (size_t)(w0_end - out);
-    size_t w1n = (size_t)(w1_end - out1);
-
-    join_tokens(ac, input, len, out, out_n, dst_idx, lane_pos(&l0), out1, w1n, split1);
+    /* Lane 0 starts on a true boundary. Each later lane's first tokens may be
+     * misaligned; walk the true stream forward (one token at a time) until a
+     * lane token boundary coincides with it, then adopt the lane's remainder. */
+    uint8_t *ob = (uint8_t *)out;
+    size_t dst = cnt[0];
+    const uint8_t *pos = P[0];
+    for (int k = 1; k < NL; k++) {
+        const uint8_t *s = L[k].wbase;
+        size_t m = cnt[k];
+        const uint8_t *pend = P[k];
+        const uint8_t *q = input + st[k];
+        size_t idx = 0;
+        while (pos <= pend) {
+            while (q < pos) {
+                if (idx >= m) goto lane_consumed;
+                q += tl[gs_rd16(s + idx * 2u)];
+                idx++;
+            }
+            if (q == pos) {
+                size_t rest = m - idx;
+                if (rest) memcpy(ob + dst * 2u, s + idx * 2u, rest * 2u);
+                dst += rest;
+                pos = pend;
+                break;
+            }
+            gs_wr16(ob + dst * 2u, wwalk_one(cells, nend, &pos));
+            dst++;
+        }
+    lane_consumed:;
+    }
+    *out_n = dst;
     return 1;
 }
 
-#ifdef GS_PARALLEL_GREEDY
-#include <pthread.h>
-typedef struct {
-    const gs_ac *ac;
-    const uint8_t *input;
-    size_t len;
-    uint16_t *out;
-    size_t count;
-    int ok;
-} lane_job;
-
-static void *run_lane_job(void *arg) {
-    lane_job *job = (lane_job *)arg;
-    job->ok = greedy_lane_tokenise(job->ac, job->input, job->len, job->out, &job->count);
-    free(g_lane_scratch);
-    g_lane_scratch = NULL;
-    g_lane_scratch_cap = 0;
-    return NULL;
-}
-
-static int parallel_greedy(const gs_ac *ac, const uint8_t *input, size_t len,
-                           uint16_t *out, size_t *out_n) {
-    size_t split = len / 2;
-    uint16_t *tmp = (uint16_t *)malloc((len - split) * sizeof(uint16_t));
-    if (!tmp) return 0;
-    lane_job job = {ac, input + split, len - split, tmp, 0, 0};
-    pthread_t worker;
-    if (pthread_create(&worker, NULL, run_lane_job, &job)) {
-        free(tmp);
-        return 0;
+/* Independent chunks, one lane each. A lane that finishes its chunk takes the
+ * next one, so lanes stay full regardless of chunk lengths and nothing needs
+ * stitching. Chunk i is written at slot offsets[i] (leaving one slack slot per
+ * chunk) and compacted afterwards.  Returns 0 if it cannot run. */
+static int batched_lane_tokenise(const gs_ac *ac, const gs_chunk *chunks, size_t n_chunks,
+                                 uint8_t *outb, size_t out_cap_slots,
+                                 size_t *counts_tmp, size_t *total_tokens) {
+    const uint64_t *cells = ac->lane_cell;
+    if (!cells) return 0;
+    size_t need = 0;
+    for (size_t i = 0; i < n_chunks; i++) {
+        if (chunks[i].len) {
+            if (need > SIZE_MAX / 2u - chunks[i].len - 4u) return 0;
+            need += chunks[i].len + 1u;
+        }
     }
-    size_t n = 0, pos = split;
-    int ok = greedy_lane_tokenise(ac, input, split, out, &n);
-    pthread_join(worker, NULL);
-    if (ok && job.ok) {
-        /* Revisit every start that could have matched across the cut. */
-        while (n && split - pos < LANE_MAX_TOKEN_LEN)
-            pos -= ac->lane_tok_len[gs_rd16((const uint8_t *)(out + --n))];
-        join_tokens(ac, input, len, out, out_n, n, pos, tmp, job.count, split);
+    if (need + 2u > out_cap_slots) return 0;
+    size_t *off = (size_t *)malloc(sizeof(size_t) * (n_chunks ? n_chunks : 1u));
+    if (!off) return 0;
+    size_t run = 0;
+    for (size_t i = 0; i < n_chunks; i++) {
+        off[i] = run;
+        counts_tmp[i] = 0;
+        if (chunks[i].len) run += chunks[i].len + 1u;
     }
-    free(tmp);
-    return ok && job.ok;
-
+    int NL = GS_BATCH_LANES;
+    if (NL > GS_MAX_LANES) NL = GS_MAX_LANES;
+    gs_wlane L[GS_MAX_LANES];
+    int act[GS_MAX_LANES], na = 0;
+    size_t next = 0;
+    for (int k = 0; k < NL; k++) {
+        while (next < n_chunks && chunks[next].len == 0) next++;
+        if (next >= n_chunks) break;
+        L[k].p = chunks[next].data; L[k].cp = GS_ROOT_CP;
+        L[k].end = L[k].nend = chunks[next].data + chunks[next].len;
+        L[k].wbase = L[k].w = outb + off[next] * 2u;
+        L[k].id = next++;
+        act[na++] = k;
+    }
+    while (na) {
+        wkern_run(cells, L, act, na);
+        int m = 0;
+        for (int i = 0; i < na; i++) {
+            int k = act[i];
+            if (L[k].p < L[k].end) { act[m++] = k; continue; }
+            wlane_finish(cells, &L[k]);
+            counts_tmp[L[k].id] = (size_t)(L[k].w - L[k].wbase) / 2u;
+            while (next < n_chunks && chunks[next].len == 0) next++;
+            if (next < n_chunks) {
+                L[k].p = chunks[next].data; L[k].cp = GS_ROOT_CP;
+                L[k].end = L[k].nend = chunks[next].data + chunks[next].len;
+                L[k].wbase = L[k].w = outb + off[next] * 2u;
+                L[k].id = next++;
+                act[m++] = k;
+            }
+        }
+        na = m;
+    }
+    size_t dst = 0;
+    for (size_t i = 0; i < n_chunks; i++) {
+        size_t c = counts_tmp[i];
+        if (c && dst != off[i]) memmove(outb + dst * 2u, outb + off[i] * 2u, c * 2u);
+        dst += c;
+    }
+    free(off);
+    *total_tokens = dst;
+    return 1;
 }
-
-#endif
 
 /* ---------------- sparse dense-hot greedy walker ---------------- */
 
@@ -1121,9 +1219,6 @@ static GS_NOINLINE void sparse_greedy_tokenise(const gs_ac *GS_RESTRICT ac,
 
 static void greedy_tokenise(const gs_ac *ac, const uint8_t *input, size_t len,
                             uint16_t *out, size_t *out_n) {
-#ifdef GS_PARALLEL_GREEDY
-    if (len >= 262144 && ac->lane_cell && parallel_greedy(ac, input, len, out, out_n)) return;
-#endif
     if (greedy_lane_tokenise(ac, input, len, out, out_n)) return;
     sparse_greedy_tokenise(ac, input, len, out, out_n);
 }
@@ -1514,7 +1609,7 @@ int gs_encode_u32(const gs_dict *d, const uint8_t *in, size_t len,
     return GS_OK;
 }
 
-/* 2-lane interleaved batched chunk tokenization (exact mirror of tokenise_append_u16_batched). */
+/* Batched chunk tokenization; the greedy lane path handles several chunks per call. */
 int gs_encode_u16_batched(const gs_dict *d, const gs_chunk *chunks, size_t n_chunks,
                           const gs_tokenize_options *opts,
                           uint16_t *out, size_t out_cap, size_t *out_len,
@@ -1546,28 +1641,17 @@ int gs_encode_u16_batched(const gs_dict *d, const gs_chunk *chunks, size_t n_chu
                     ac->lane_cell != NULL);
     size_t on = 0;
     size_t i = 0;
-    if (can_lane) {
-        size_t max_len = 0;
-        for (size_t k = 0; k < n_chunks; k++) if (chunks[k].len > max_len) max_len = chunks[k].len;
-        while (i + 2u <= n_chunks) {
-            size_t n0 = chunks[i].len, n1 = chunks[i + 1].len;
-            if (n0 > 0 && n0 == n1 && on + n0 * 2u <= out_cap) {
-                uint16_t *scratch = lane_scratch_get(n1);
-                if (scratch) {
-                    size_t c0 = 0, c1 = 0;
-                    lane_interleave_chunks(ac->lane_cell,
-                                           chunks[i].data, chunks[i + 1].data, n0,
-                                           out + on, scratch, &c0, &c1);
-                    memcpy(out + on + c0, scratch, c1 * sizeof(uint16_t));
-                    if (counts && i < counts_cap) counts[i] = c0;
-                    if (counts && i + 1 < counts_cap) counts[i + 1] = c1;
-                    on += c0 + c1;
-                    i += 2u;
-                    continue;
-                }
-            }
-            break;
+    if (can_lane && n_chunks >= 2u) {
+        size_t *ct = (size_t *)malloc(sizeof(size_t) * n_chunks);
+        size_t total = 0;
+        if (ct && batched_lane_tokenise(ac, chunks, n_chunks, (uint8_t *)out, out_cap, ct, &total)) {
+            for (size_t k = 0; k < n_chunks; k++)
+                if (counts && k < counts_cap) counts[k] = ct[k];
+            free(ct);
+            if (out_len) *out_len = total;
+            return GS_OK;
         }
+        free(ct);
     }
     for (; i < n_chunks; i++) {
         size_t cl = chunks[i].len;

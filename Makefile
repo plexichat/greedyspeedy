@@ -14,6 +14,9 @@ FUZZ_PACK_SEEDS = fuzz/seeds/pack_auto.bin fuzz/seeds/pack_full.bin \
 
 all: gs_cli$(EXE) test_gs$(EXE) gs_bench$(EXE) gs_mbs$(EXE)
 
+# developer tools (not built by default): make tools
+tools: fuzz_diff$(EXE) gs_bench_chunks$(EXE)
+
 %.o: %.c include/greedyspeedy.h src/gs_internal.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -33,6 +36,12 @@ gs_bench$(EXE): bench/gs_bench.c libgreedyspeedy.a
 
 gs_mbs$(EXE): bench/gs_mbs.c libgreedyspeedy.a
 	$(CC) $(CFLAGS) bench/gs_mbs.c libgreedyspeedy.a -o $@ $(LDFLAGS)
+
+fuzz_diff$(EXE): tests/fuzz_diff.c libgreedyspeedy.a
+	$(CC) $(CFLAGS) tests/fuzz_diff.c libgreedyspeedy.a -o fuzz_diff$(EXE) $(LDFLAGS)
+
+gs_bench_chunks$(EXE): bench/gs_bench_chunks.c libgreedyspeedy.a
+	$(CC) $(CFLAGS) bench/gs_bench_chunks.c libgreedyspeedy.a -o gs_bench_chunks$(EXE) $(LDFLAGS)
 
 fuzz_dict_smoke$(EXE): fuzz/fuzz_dict.c fuzz/fuzz_driver.c fuzz/fuzz_common.h libgreedyspeedy.a
 	$(CC) $(CFLAGS) -Ifuzz -DGS_FUZZ_STANDALONE fuzz/fuzz_dict.c fuzz/fuzz_driver.c libgreedyspeedy.a -o $@ $(LDFLAGS)
@@ -54,6 +63,6 @@ test: test_gs$(EXE)
 bench: gs_bench$(EXE) gs_mbs$(EXE)
 
 clean:
-	rm -f $(OBJ) libgreedyspeedy.a gs_cli gs_cli.exe test_gs test_gs.exe gs_bench gs_bench.exe gs_mbs gs_mbs.exe $(FUZZ_SMOKE)
+	rm -f $(OBJ) libgreedyspeedy.a gs_cli gs_cli.exe test_gs test_gs.exe gs_bench gs_bench.exe gs_mbs gs_mbs.exe $(FUZZ_SMOKE) fuzz_diff fuzz_diff.exe gs_bench_chunks gs_bench_chunks.exe
 
-.PHONY: all test bench fuzz-smoke clean
+.PHONY: all tools test bench fuzz-smoke clean

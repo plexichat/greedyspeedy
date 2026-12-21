@@ -212,7 +212,9 @@ int gs_encode_pack_u16(const gs_dict *d, const uint8_t *in, size_t len,
 
 typedef gs_bytes gs_chunk;
 
-/* Independent per-chunk tokenisation (no token crosses chunk boundaries). */
+/* Independent per-chunk tokenisation (no token crosses chunk boundaries).
+ * The multi-lane path needs out_cap >= sum(len + 1) + 2; with a smaller
+ * buffer it falls back to per-chunk encoding. */
 int gs_encode_u16_batched(const gs_dict *d, const gs_chunk *chunks, size_t n_chunks,
                           const gs_tokenize_options *opts,
                           uint16_t *out, size_t out_cap, size_t *out_len,

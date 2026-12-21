@@ -7,9 +7,9 @@ loaded from the `GSDC` binary format.
 
 ## Features
 
-- Greedy Aho-Corasick tokenisation with a two-lane walker, a branchless
-  CMOV lane step on x86-64, dense hot rows, a double-array trie for cold
-  states, and a compact sparse fallback.
+- Greedy Aho-Corasick tokenisation with a 2-6 lane walker, a branchless
+  CMOV select on x86-64, static dead-end cells, dense hot rows, a
+  double-array trie for cold states, and a compact sparse fallback.
 - Alternative token-cover strategies: backtracking, minimal-token,
   frequency-weighted, context-weighted, and beam search.
 - AVX2 and scalar detokenisation kernels selected at run time. Each token has a
@@ -37,6 +37,7 @@ Requirements: a C11 compiler (`gcc` or `clang`), `make` on POSIX or
 make                 # builds gs_cli, test_gs, gs_bench, and gs_mbs
 make test            # runs the unit tests (1041 checks)
 make bench           # builds gs_bench and gs_mbs
+make tools           # builds fuzz_diff and gs_bench_chunks
 make fuzz-smoke      # runs the deterministic mutation smoke tests
 make clean
 ```
@@ -204,13 +205,16 @@ Mode byte `0xff` selects automatically in `gs_pack_u16` and
   loader (301 inputs), packed-stream unpackers (1505 inputs), and decode paths
   (1505 inputs), starting from the seeds in `fuzz/seeds/`.
 - CI (`.github/workflows/ci.yml`) runs:
-  - Make with GCC and Clang on Ubuntu: build, unit tests, fuzz smoke, and a
-    CLI round trip (including `train --out -` and malformed token input).
+  - Make with GCC and Clang on Ubuntu: build, unit tests, fuzz smoke,
+    developer tools, and a CLI round trip (including `train --out -` and
+    malformed token input). GCC also runs a differential encode check
+    (default build against `-DGS_NO_ASM`).
   - CMake on Ubuntu, Windows, and macOS: build, unit tests, and install. On
     Ubuntu it also builds and tests the shared library, builds and runs an
     installed-package consumer, and checks pkg-config.
-  - An ASan/UBSan build on Ubuntu: unit tests with leak detection and the
-    fuzz smoke target (`test_gs` and `fuzz-smoke`).
+  - An ASan/UBSan build on Ubuntu: unit tests with leak detection, the fuzz
+    smoke target, and a short `fuzz_diff` run (`test_gs`, `fuzz-smoke`,
+    `fuzz_diff`).
   - Clang libFuzzer runs for `fuzz_dict`, `fuzz_pack`, and `fuzz_decode`.
 - Parity checks passed:
   - 238 combinations of two dictionaries, seven inputs, seven strategy settings,
@@ -223,6 +227,10 @@ Mode byte `0xff` selects automatically in `gs_pack_u16` and
   - The unit suite compares serial and parallel training and evaluation:
     pair counting (more than 1M word symbols), chunked word counting with a
     word cap (more than 8 MiB), and evaluation encoding (more than 3 MiB).
+  - `fuzz_diff` compared the new multi-lane walker with the earlier two-lane
+    library on 700 random cases (and 400 cases with the small seed dictionary):
+    all encode entry points produced identical hashes. The default,
+    `-DGS_NO_ASM`, and `-DGS_SELECT_MASK` builds also matched each other.
 
 ## Benchmarks
 
@@ -237,7 +245,7 @@ the fastest block. Each table value is the best block over 16 pinned runs.
 `QueryPerformanceCounter` wall-clock time, where 1 MB = 1,000,000 bytes (higher
 is better). Absolute MB/s depends on the CPU clock; cycles/byte does not. Token
 counts, decoded bytes, and packed mode bytes were checked in every run. The
-greedy encode table predates the x86-64 CMOV lane step and was not remeasured.
+greedy encode table predates the multi-lane walker and was not remeasured.
 
 The harness is in the repository. `bench/gs_mbs.c` is the single-thread
 benchmark; it prints the fastest of four timed blocks for encode, packed
@@ -299,6 +307,49 @@ The decode table uses the zero-allocation APIs (`gs_decode_packed_into`,
 `gs_decode_packed`) allocate and free their output with `malloc`/`free`; their
 wall time includes allocator cost and is not listed here.
 
+## Lane walker notes
+
+The greedy encoder (`src/ac.c`) splits an input across 2-6 independent lanes and
+stitches the streams at the first matching token boundary. Each trie edge is one
+64-bit cell: a 16-bit owner tag, a signed rewind delta, the target row base, and
+the deepest terminal token on the path to the target state. "Deepest terminal
+token on the path" is a static property of a trie state, so the walker keeps no
+dynamic best-match register; a dead end emits the token, rewinds, and takes the
+first edge of the next token in the same step.
+
+- The per-lane select compiles to three `cmov`s. On x86-64 GCC/Clang it is written
+  as inline assembly because GCC 12 turns the equivalent ternaries into
+  unpredictable branches (no speed-up at all in that form). `-DGS_NO_ASM` selects a
+  ternary version and `-DGS_SELECT_MASK` a pure-arithmetic one; all three produce
+  identical output.
+- There is no safety tail: the unchecked loop is exact for any cursor `< n`, so the
+  lane path applies from 64 bytes up (previously 2 KiB, below which the much slower
+  sparse walker ran). Inputs of 64 KiB and up use six lanes; inputs from 160 bytes
+  use four, and smaller ones two.
+- `gs_encode_u16_batched` gives each lane its own chunk and refills lanes as chunks
+  finish, so chunk lengths need not match. It needs `sum(len + 1) + 2` output slots
+  and falls back to per-chunk encoding otherwise.
+
+### Verifying changes
+
+```sh
+make tools
+cc -O3 -std=c11 -Iinclude tests/fuzz_diff.c /path/to/ref/libgreedyspeedy.a -o fuzz_diff_ref
+./fuzz_diff dict.gsdc sample.txt 700 11 > new.txt
+./fuzz_diff_ref dict.gsdc sample.txt 700 11 > ref.txt
+cmp new.txt ref.txt
+./gs_bench_chunks dict.gsdc requests.bin 674 5 150 label   # distinct 674-byte chunks
+```
+
+`fuzz_diff` hashes every encode entry point (exact-size buffers, fused pack, batched
+with zero/unequal chunks, undersized output). Build the reference library from an
+earlier revision, or with `-DGS_NO_ASM`. Build either library with
+`-fsanitize=address,undefined` to also catch out-of-bounds access.
+
+A note on benchmarking small inputs: re-encoding one fixed request in a loop lets the
+branch predictor memorise the input and reports a number several times better than
+distinct requests give. Use many different chunks (`gs_bench_chunks`).
+
 ## Repository layout
 
 - `include/greedyspeedy.h` - public C API and version macros.
@@ -308,10 +359,14 @@ wall time includes allocator cost and is not listed here.
 - `bench/gs_bench.c` - portable encode benchmark (`gs_bench <dict> <input> <iters> [strategy lookahead beam]`).
 - `bench/gs_mbs.c`, `bench/run_bench.py` - single-core cycles/byte and MB/s
   harness used for the tables above.
+- `bench/gs_bench_chunks.c` - encode benchmark over many distinct chunks
+  (`make tools`).
 - `fuzz/` - libFuzzer targets (`fuzz_dict.c`, `fuzz_pack.c`, `fuzz_decode.c`),
   shared helpers, the standalone mutation driver, and seed inputs in
   `fuzz/seeds/`.
 - `tests/test_gs.c` - self-contained test suite.
+- `tests/fuzz_diff.c` - differential encoder harness that hashes every encode
+  entry point across random inputs (`make tools`).
 - `cmake/greedyspeedyConfig.cmake.in`, `greedyspeedy.pc.in` - CMake package
   config and pkg-config templates.
 - `.github/workflows/ci.yml` - CI workflow.
