@@ -342,12 +342,14 @@ static int decode_slots_scalar_loop(const uint8_t *GS_RESTRICT slots,
             size_t l0 = (size_t)(q0 >> 56), l1 = (size_t)(q1 >> 56);
             size_t l2 = (size_t)(q2 >> 56), l3 = (size_t)(q3 >> 56);
             size_t lens_or = l0 | l1 | l2 | l3;
-            size_t sum = (l0 + l1) + (l2 + l3);
+            size_t l01 = l0 + l1;
+            size_t l012 = l01 + l2;
+            size_t sum = l012 + l3;
             if (GS_LIKELY(lens_or <= 7u && op + sum <= oend)) {
                 uint8_t *p0 = op;
                 uint8_t *p1 = p0 + l0;
-                uint8_t *p2 = p0 + (l0 + l1);
-                uint8_t *p3 = p0 + (sum - l3);
+                uint8_t *p2 = p0 + l01;
+                uint8_t *p3 = p0 + l012;
                 gs_wr64(p0, q0);
                 gs_wr64(p1, q1);
                 gs_wr64(p2, q2);
