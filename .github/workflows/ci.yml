@@ -1,0 +1,142 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  make:
+    name: Make (${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, test, and fuzz smoke
+        run: |
+          make CC=${{ matrix.cc }}
+          make CC=${{ matrix.cc }} test
+          make CC=${{ matrix.cc }} fuzz-smoke
+      - name: CLI round trip
+        if: matrix.cc == 'gcc'
+        run: |
+          printf 'the quick brown fox jumps over the lazy dog. the quick brown fox. banana bandana ananas\n' > /tmp/corpus.txt
+          ./gs_cli train /tmp/corpus.txt 280 --out /tmp/d.gsdc
+          ./gs_cli /tmp/d.gsdc encode /tmp/corpus.txt > /tmp/toks.txt
+          ./gs_cli /tmp/d.gsdc decode /tmp/toks.txt > /tmp/out.bin
+          cmp /tmp/corpus.txt /tmp/out.bin
+          ./gs_cli /tmp/d.gsdc pack /tmp/corpus.txt /tmp/pk.bin --mode auto
+          ./gs_cli /tmp/d.gsdc unpack /tmp/pk.bin > /tmp/toks2.txt
+          cmp /tmp/toks.txt /tmp/toks2.txt
+          ./gs_cli /tmp/d.gsdc decode-packed /tmp/pk.bin > /tmp/out2.bin
+          cmp /tmp/corpus.txt /tmp/out2.bin
+          cat /tmp/corpus.txt | ./gs_cli /tmp/d.gsdc encode - > /tmp/toks3.txt
+          cmp /tmp/toks.txt /tmp/toks3.txt
+          ./gs_cli /tmp/d.gsdc eval /tmp/corpus.txt
+          ./gs_cli /tmp/d.gsdc encode /tmp/corpus.txt --strategy beam --beam 4 > /tmp/toks4.txt
+          ./gs_cli /tmp/d.gsdc decode /tmp/toks4.txt > /tmp/out4.bin
+          cmp /tmp/corpus.txt /tmp/out4.bin
+          # Training to stdout with '-' must give the same dictionary as --out FILE.
+          ./gs_cli train /tmp/corpus.txt 280 --out - > /tmp/d2.gsdc 2>/dev/null
+          ./gs_cli /tmp/d.gsdc hash > /tmp/h1.txt
+          ./gs_cli /tmp/d2.gsdc hash > /tmp/h2.txt
+          cmp /tmp/h1.txt /tmp/h2.txt
+          # Malformed token text must fail, not decode a prefix.
+          if printf '1 2, 3\n' | ./gs_cli /tmp/d.gsdc decode - > /dev/null 2>&1; then
+            echo "malformed token text was accepted" >&2
+            exit 1
+          fi
+          ./gs_cli --version
+          ./gs_cli --help > /dev/null
+
+  cmake:
+    name: CMake (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Install
+        run: cmake --install build --config Release --prefix install
+      - name: Installed CLI runs
+        if: matrix.os == 'ubuntu-latest'
+        run: ./install/bin/gs_cli --version
+      - name: Shared library build and test
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cmake -S . -B build-shared -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
+          cmake --build build-shared --config Release
+          ctest --test-dir build-shared -C Release --output-on-failure
+      - name: Installed package consumer
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          mkdir -p /tmp/consumer
+          cat > /tmp/consumer/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(consumer C)
+          find_package(greedyspeedy 1.1 REQUIRED)
+          add_executable(consumer main.c)
+          target_link_libraries(consumer PRIVATE greedyspeedy::greedyspeedy)
+          EOF
+          cat > /tmp/consumer/main.c <<'EOF'
+          #include <greedyspeedy.h>
+          #include <stdio.h>
+          int main(void) {
+              gs_dict *d = NULL;
+              if (gs_dict_passthrough(&d) != GS_OK) return 1;
+              gs_dict_free(d);
+              printf("%s\n", GS_VERSION_STRING);
+              return 0;
+          }
+          EOF
+          cmake -S /tmp/consumer -B /tmp/consumer/build -DCMAKE_PREFIX_PATH="$PWD/install"
+          cmake --build /tmp/consumer/build
+          /tmp/consumer/build/consumer
+          PKG_CONFIG_PATH="$PWD/install/lib/pkgconfig" pkg-config --modversion greedyspeedy
+
+  sanitizers:
+    name: ASan and UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with sanitizers
+        run: |
+          make CC=gcc CFLAGS="-O1 -g -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-variable -Iinclude -Isrc -fsanitize=address,undefined -fno-omit-frame-pointer" LDFLAGS="-pthread -fsanitize=address,undefined" all fuzz_dict_smoke fuzz_pack_smoke fuzz_decode_smoke
+      - name: Unit tests with leak check
+        run: ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./test_gs
+      - name: Fuzz smoke with sanitizers
+        run: ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 make fuzz-smoke
+
+  fuzz:
+    name: libFuzzer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build fuzzers
+        run: |
+          cmake -S . -B build-fuzz -DCMAKE_C_COMPILER=clang -DGS_BUILD_FUZZERS=ON \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build-fuzz
+      - name: Run fuzzers
+        run: |
+          for f in fuzz_dict fuzz_pack fuzz_decode; do
+            ./build-fuzz/$f -max_total_time=30 -max_len=65536 -timeout=10 fuzz/seeds
+          done
