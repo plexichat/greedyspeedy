@@ -125,6 +125,9 @@ int main(int argc, char **argv) {
     size_t dec_iters = (size_t)atoll(argv[4]);
     if (enc_iters < 4) enc_iters = 4;
     if (dec_iters < 4) dec_iters = 4;
+    const char *unknown_env = getenv("GS_DECODE_UNKNOWN");
+    int unknown_len = unknown_env && unknown_env[0];
+    int64_t u16_expected = unknown_len ? -1 : (int64_t)il;
     size_t per = enc_iters / 4, dper = dec_iters / 4;
     gs_tokenize_options opts = { GS_STRATEGY_GREEDY, 0, 1 };
 
@@ -161,7 +164,7 @@ int main(int argc, char **argv) {
     {
         double w0 = stamp_now().ns;
         do {
-            if (gs_decode_u16_into(d, tok, nt, dst, il + 64, (int64_t)il) != GS_OK) return 1;
+            if (gs_decode_u16_into(d, tok, nt, dst, il + 64, u16_expected) != GS_OK) return 1;
             acc += dst[il - 1];
         } while (stamp_now().ns - w0 < 1e8);
     }
@@ -196,7 +199,7 @@ int main(int argc, char **argv) {
 
         s0 = stamp_now();
         for (size_t k = 0; k < dper; k++) {
-            if (gs_decode_u16_into(d, tok, nt, dst, il + 64, (int64_t)il) != GS_OK) return 1;
+            if (gs_decode_u16_into(d, tok, nt, dst, il + 64, u16_expected) != GS_OK) return 1;
             acc += dst[il - 1];
         }
         s1 = stamp_now();

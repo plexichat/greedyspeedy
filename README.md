@@ -251,9 +251,9 @@ It never chooses bitpack or ranked; request those explicitly with `0x03` or
 ## Benchmarks
 
 All figures below are single-core measurements from the `benchmark` job in
-GitHub Actions on `windows-latest`, built with CMake in Release mode (MSVC).
-The benchmark process has one thread, pinned to a single CPU core at highest
-priority.
+GitHub Actions on `windows-latest` (AMD EPYC 7763 64-Core Processor), built
+with CMake in Release mode (MSVC). The benchmark process has one thread,
+pinned to a single CPU core at highest priority.
 
 Each process warms the CPU, runs four timed blocks per operation, and reports
 the fastest block. Each table value is the best block over 16 pinned runs.

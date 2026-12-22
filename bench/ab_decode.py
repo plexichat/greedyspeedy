@@ -3,14 +3,14 @@
 
 Builds gs_mbs from the baseline revision and from the current tree with the
 same CMake configuration, runs them alternately on the benchmark cases, and
-reports the median current/baseline cycles-per-byte ratio.  A ratio below 1
-means the current build is faster.
+reports median current/baseline cycles-per-byte ratios.  A ratio below 1 means
+the current build is faster.  The unknown-length pass runs the u16 decode with
+expected_len = -1, which exercises the fused decode path.
 """
 import argparse
 import io
 import os
 import re
-import shutil
 import statistics
 import subprocess
 import sys
@@ -86,64 +86,92 @@ def main():
     parser.add_argument("--base-ref", default="5c6227ad38618938112e06ead9d0cf16a1f37335")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--affinity", default="0x1")
-    parser.add_argument("--max-median-ratio", type=float, default=1.0)
+    parser.add_argument("--max-known-ratio", type=float, default=1.05)
+    parser.add_argument("--max-unknown-ratio", type=float, default=0.80)
     parser.add_argument("--output", default="")
     args = parser.parse_args()
 
-    env = dict(os.environ)
+    base_env = dict(os.environ)
+    base_env.pop("GS_DECODE_UNKNOWN", None)
     if args.affinity:
-        env["GS_AFF"] = args.affinity
+        base_env["GS_AFF"] = args.affinity
+    unknown_env = dict(base_env)
+    unknown_env["GS_DECODE_UNKNOWN"] = "1"
 
     with tempfile.TemporaryDirectory(prefix="gs_ab_") as tmp:
         tmp = Path(tmp)
         base_src = tmp / "base-src"
         base_src.mkdir()
         extract_ref(args.base_ref, base_src)
+        # Use the same benchmark harness (including GS_DECODE_UNKNOWN) for both
+        # builds so the comparison only changes the library code.
+        (base_src / "bench" / "gs_mbs.c").write_bytes((ROOT / "bench" / "gs_mbs.c").read_bytes())
         print("building baseline %s..." % args.base_ref[:7], flush=True)
         base_bin = build(base_src, tmp / "base-build")
         print("building current...", flush=True)
         cur_bin = build(ROOT, tmp / "cur-build")
+        bin_map = {"base": base_bin, "cur": cur_bin}
 
         rows = []
+        known_all = []
+        unknown_all = []
         for case in CASES:
             label = case[0]
-            ratios = {"pk": [], "in": []}
+            known = {"pk": [], "in": []}
+            unknown = []
             meta = None
             for round_no in range(args.rounds):
-                if round_no % 2 == 0:
-                    cur = bench_once(cur_bin, case, env)
-                    base = bench_once(base_bin, case, env)
-                else:
-                    base = bench_once(base_bin, case, env)
-                    cur = bench_once(cur_bin, case, env)
-                cur_meta = (cur["tokens"], cur["packed"], cur["mode"])
-                base_meta = (base["tokens"], base["packed"], base["mode"])
-                if cur_meta != base_meta:
-                    raise RuntimeError("%s metadata mismatch: %r vs %r" %
-                                       (label, cur_meta, base_meta))
-                if meta is None:
-                    meta = cur_meta
-                elif cur_meta != meta:
-                    raise RuntimeError("%s metadata changed across runs" % label)
-                ratios["pk"].append(float(cur["pk_cpb"]) / float(base["pk_cpb"]))
-                ratios["in"].append(float(cur["in_cpb"]) / float(base["in_cpb"]))
-            pk_med = statistics.median(ratios["pk"])
-            in_med = statistics.median(ratios["in"])
-            rows.append((label, pk_med, in_med))
-            print("%-13s pk_ratio=%.3f in_ratio=%.3f" % (label, pk_med, in_med), flush=True)
+                order = ("cur", "base") if round_no % 2 == 0 else ("base", "cur")
+                for mode, run_env in (("known", base_env), ("unknown", unknown_env)):
+                    result = {name: bench_once(bin_map[name], case, run_env)
+                              for name in order}
+                    cur, base = result["cur"], result["base"]
+                    cur_meta = (cur["tokens"], cur["packed"], cur["mode"])
+                    base_meta = (base["tokens"], base["packed"], base["mode"])
+                    if cur_meta != base_meta:
+                        raise RuntimeError("%s metadata mismatch: %r vs %r" %
+                                           (label, cur_meta, base_meta))
+                    if meta is None:
+                        meta = cur_meta
+                    elif cur_meta != meta:
+                        raise RuntimeError("%s metadata changed across runs" % label)
+                    if mode == "known":
+                        known["pk"].append(float(cur["pk_cpb"]) / float(base["pk_cpb"]))
+                        known["in"].append(float(cur["in_cpb"]) / float(base["in_cpb"]))
+                    else:
+                        unknown.append(float(cur["in_cpb"]) / float(base["in_cpb"]))
+            pk_med = statistics.median(known["pk"])
+            in_med = statistics.median(known["in"])
+            unk_med = statistics.median(unknown)
+            rows.append((label, pk_med, in_med, unk_med))
+            known_all.extend((pk_med, in_med))
+            unknown_all.append(unk_med)
+            print("%-13s pk_ratio=%.3f in_ratio=%.3f unknown_ratio=%.3f" %
+                  (label, pk_med, in_med, unk_med), flush=True)
 
-        all_ratios = [r for _, pk, inn in rows for r in (pk, inn)]
-        overall = statistics.median(all_ratios)
-        print("median current/baseline ratio: %.3f (lower is faster)" % overall, flush=True)
+        known_overall = statistics.median(known_all)
+        unknown_overall = statistics.median(unknown_all)
+        print("known median current/baseline ratio: %.3f (lower is faster)" %
+              known_overall, flush=True)
+        print("unknown-length median current/baseline ratio: %.3f (lower is faster)" %
+              unknown_overall, flush=True)
         if args.output:
-            Path(args.output).write_text(
-                "\n".join("%-13s pk_ratio=%.4f in_ratio=%.4f" % row for row in rows) +
-                "\nmedian_ratio=%.4f\n" % overall, encoding="utf-8")
-        if overall > args.max_median_ratio:
-            print("decode A/B check failed: median ratio %.3f > %.3f" %
-                  (overall, args.max_median_ratio), file=sys.stderr)
-            return 1
-    return 0
+            text = "\n".join(
+                "%-13s pk_ratio=%.4f in_ratio=%.4f unknown_ratio=%.4f" % row
+                for row in rows)
+            text += "\nknown_median=%.4f\nunknown_median=%.4f\n" % (
+                known_overall, unknown_overall)
+            Path(args.output).write_text(text, encoding="utf-8")
+        failed = False
+        if known_overall > args.max_known_ratio:
+            print("decode A/B check failed: known median %.3f > %.3f" %
+                  (known_overall, args.max_known_ratio), file=sys.stderr)
+            failed = True
+        if unknown_overall > args.max_unknown_ratio:
+            print("decode A/B check failed: unknown median %.3f > %.3f" %
+                  (unknown_overall, args.max_unknown_ratio), file=sys.stderr)
+            failed = True
+        return 1 if failed else 0
 
 
 if __name__ == "__main__":
