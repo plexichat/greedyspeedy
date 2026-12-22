@@ -231,7 +231,7 @@ It never chooses bitpack or ranked; request those explicitly with `0x03` or
   - A `decode-ab` job on Windows compares current decode against the previous
     decode baseline and uploads the paired A/B ratios. It fails if the known
     median ratio is above 1.02, the unknown median is above 0.50, the worst
-    unknown case is above 0.60, or the worst non-req known case is above 1.12.
+    unknown case is above 0.60, or the worst known case is above 1.12.
   - An ASan/UBSan build on Ubuntu: unit tests with leak detection, the fuzz
     smoke target, and a short `fuzz_diff` run (`test_gs`, `fuzz-smoke`,
     `fuzz_diff`).
@@ -291,6 +291,16 @@ u16 decode with `expected_len = -1`; the CI A/B job uses that mode to check
 the fused unknown-length path. On non-Windows systems core cycles are not
 available, so `Cycles/byte` prints `n/a` and throughput uses the monotonic
 clock.
+
+The multi-thread throughput benchmark is separate: `bench/gs_mt.c` builds as
+`gs_mt`. It runs worker threads over the full input with private buffers and a
+shared dictionary, verifies every decoded byte, and reports aggregate GB/s
+over synchronized phases. The tables in this README stay single-threaded; use
+`gs_mt` to measure scaling on your machine:
+
+```sh
+gs_mt <dict.gsdc> <input> <threads> <enc_iters> <dec_iters>
+```
 
 Inputs in `bench/data/`: `enwik` = 300,000 B text, `code` = 886,879 B source
 sample, `he` = 148,935 B, `ar` = 426,800 B, `req` = 674 B request text.
@@ -387,6 +397,7 @@ distinct requests give. Use many different chunks (`gs_bench_chunks`).
 - `bench/gs_mbs.c`, `bench/run_bench.py`, `bench/update_readme.py`, `bench/data/`
   - single-core cycles/byte and throughput harness, README refresh tool,
   benchmark inputs, and dictionaries used for the tables above.
+- `bench/gs_mt.c` - separate multi-thread throughput benchmark.
 - `bench/gs_bench_chunks.c` - encode benchmark over many distinct chunks
   (`make tools`).
 - `fuzz/` - libFuzzer targets (`fuzz_dict.c`, `fuzz_pack.c`, `fuzz_decode.c`),

@@ -381,57 +381,17 @@ GS_ALWAYS_INLINE uint8_t *decode_store_slot(uint8_t *p, uint64_t q,
 }
 
 /* Leaf batch loop: no calls, so both bounds and the slot pointers stay in
- * registers.  Two loop versions are provided and selected per call by the
- * average token length (decoded length / token count), which correlates
- * with the fraction of long (8..15 byte) tokens:
- *
- *  - decode_slots_fast_long: single path with per-token high-table
- *    branches.  Best when long tokens are common (English text, ~9%):
- *    a batch-level short/long branch would mispredict on ~32% of batches.
- *  - decode_slots_fast_short: batch-level short/long split with an inline
- *    high-table path.  Best when long tokens are rare (source code, ~1%):
- *    the batch branch is then almost always taken the same way and the
- *    per-token branches of the long version cost more than they save.
- *
- * Both versions issue all four slot loads up front (memory-level
- * parallelism), handle lengths 8..15 inline instead of bailing to the
- * tail, and return at token end, at the output-bound region, or when a
- * batch contains an escape / invalid slot (length 255); the caller
- * finishes with the checked tail.  The bound checks use the worst-case
- * batch output (4*15=60 bytes plus headroom slack), so overlapping stores
- * never leave the destination.  High-table ids are re-read from tp (still
- * pointing at this batch) so the token ids stay out of the register set
- * on the common all-short path. */
-GS_DECODE_ALIGN static GS_NOINLINE void decode_slots_fast_long(const uint8_t *GS_RESTRICT slots,
-                                                                decode_slots_state *st) {
-    const uint8_t *tp = st->tp;
-    const uint8_t *tend = st->tend;
-    uint8_t *op = st->op;
-    const uint8_t *oend = st->oend;
-    uintptr_t safe = (uintptr_t)oend - 76u;
-    for (size_t b = (size_t)(tend - tp) >> 3; b && (uintptr_t)op <= safe; b--, tp += 8u) {
-        uint32_t w0 = gs_rd32(tp), w1 = gs_rd32(tp + 4u);
-        size_t id0 = (uint16_t)w0, id1 = w0 >> 16;
-        size_t id2 = (uint16_t)w1, id3 = w1 >> 16;
-        uint64_t q0 = gs_rd64(slots + id0 * GS_SLOT_BYTES);
-        uint64_t q1 = gs_rd64(slots + id1 * GS_SLOT_BYTES);
-        uint64_t q2 = gs_rd64(slots + id2 * GS_SLOT_BYTES);
-        uint64_t q3 = gs_rd64(slots + id3 * GS_SLOT_BYTES);
-        size_t lens_or = (size_t)((q0 | q1 | q2 | q3) >> 56);
-        if (GS_UNLIKELY(lens_or > 15u))
-            break;
-        uint8_t *p = op;
-        p = decode_store_slot(p, q0, slots, tp);
-        p = decode_store_slot(p, q1, slots, tp + 2u);
-        p = decode_store_slot(p, q2, slots, tp + 4u);
-        op = decode_store_slot(p, q3, slots, tp + 6u);
-    }
-    st->tp = tp;
-    st->op = op;
-}
-
-GS_DECODE_ALIGN static GS_NOINLINE void decode_slots_fast_short(const uint8_t *GS_RESTRICT slots,
-                                                                 decode_slots_state *st) {
+ * registers.  All four slot loads issue up front (memory-level parallelism).
+ * A batch of short tokens (lengths 0..7) takes the direct-store path; a mixed
+ * batch with lengths up to 15 takes the inline high-table path.  The loop
+ * returns at token end, at the output-bound region, or when a batch contains
+ * an escape / invalid slot (length 255); the caller finishes with the checked
+ * tail.  The bound checks use the worst-case batch output (28 or 60 bytes), so
+ * overlapping stores never leave the destination.  High-table ids are re-read
+ * from tp (still pointing at this batch) so token ids stay out of the register
+ * set on the common all-short path. */
+GS_DECODE_ALIGN static GS_NOINLINE void decode_slots_fast(const uint8_t *GS_RESTRICT slots,
+                                                           decode_slots_state *st) {
     const uint8_t *tp = st->tp;
     const uint8_t *tend = st->tend;
     uint8_t *op = st->op;
@@ -490,28 +450,8 @@ static int decode_slots_scalar_loop(const uint8_t *GS_RESTRICT slots,
     st.tend = tid_ptr + num_tokens * 2u;
     st.op = out_ptr;
     st.oend = out_ptr + limit;
-    /* Average token length predicts the long-token fraction: above ~3
-     * bytes/token the per-token-branch loop wins, below it the
-     * batch-split loop wins.  With an exact length this is one
-     * multiply+compare; for fused (unknown-length) decodes the first
-     * tokens are sampled instead (which also warms the slot cache). */
-    int use_long;
-    if (exact_known) {
-        use_long = (limit > 3u * num_tokens);
-    } else {
-        size_t sample = num_tokens < 24u ? num_tokens : 24u;
-        size_t sum = 0;
-        for (size_t k = 0; k < sample; k++) {
-            size_t l = slots[(size_t)gs_rd16(tid_ptr + k * 2u) * GS_SLOT_BYTES + 7u];
-            sum += (l > 15u ? 16u : l);
-        }
-        use_long = (sum > 3u * sample);
-    }
     for (;;) {
-        if (use_long)
-            decode_slots_fast_long(slots, &st);
-        else
-            decode_slots_fast_short(slots, &st);
+        decode_slots_fast(slots, &st);
         size_t i = (size_t)(st.tp - tid_ptr) / 2u;
         size_t pos = (size_t)(st.op - out_ptr);
         int r = decode_slots_tail(slots, raw_ids, rank_count, d, tid_ptr,
