@@ -28,6 +28,8 @@ jobs:
           make CC=${{ matrix.cc }} test
           make CC=${{ matrix.cc }} fuzz-smoke
           make CC=${{ matrix.cc }} tools
+      - name: Multi-thread benchmark smoke
+        run: ./gs_mt bench/data/code16.gsdc bench/data/enwik300k.bin 2 10 20 2
       - name: CLI round trip
         if: matrix.cc == 'gcc'
         run: |

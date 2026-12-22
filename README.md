@@ -295,11 +295,12 @@ clock.
 The multi-thread throughput benchmark is separate: `bench/gs_mt.c` builds as
 `gs_mt`. It runs worker threads over the full input with private buffers and a
 shared dictionary, verifies every decoded byte, and reports aggregate GB/s
-over synchronized phases. The tables in this README stay single-threaded; use
-`gs_mt` to measure scaling on your machine:
+over synchronized phases. It runs three rounds by default and reports the
+best phase of each operation. The tables in this README stay single-threaded;
+use `gs_mt` to measure scaling on your machine:
 
 ```sh
-gs_mt <dict.gsdc> <input> <threads> <enc_iters> <dec_iters>
+gs_mt <dict.gsdc> <input> <threads> <enc_iters> <dec_iters> [rounds]
 ```
 
 Inputs in `bench/data/`: `enwik` = 300,000 B text, `code` = 886,879 B source

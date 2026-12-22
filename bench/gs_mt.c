@@ -14,6 +14,7 @@
 #  define _GNU_SOURCE
 #endif
 #include "greedyspeedy.h"
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,7 @@
 #endif
 
 #define MT_MAX_THREADS 64
+#define MT_MAX_ROUNDS 100
 
 #if defined(_WIN32)
 typedef HANDLE mt_thread;
@@ -138,6 +140,7 @@ typedef struct {
     size_t ilen;
     size_t enc_iters;
     size_t dec_iters;
+    int rounds;
     int index;
     mt_barrier *bar;
     int failed;
@@ -145,6 +148,9 @@ typedef struct {
     size_t tokens;
     size_t packed;
     unsigned mode;
+    double enc_start[MT_MAX_ROUNDS], enc_end[MT_MAX_ROUNDS];
+    double pk_start[MT_MAX_ROUNDS], pk_end[MT_MAX_ROUNDS];
+    double in_start[MT_MAX_ROUNDS], in_end[MT_MAX_ROUNDS];
 } worker_ctx;
 
 static void worker_main(worker_ctx *w) {
@@ -221,42 +227,56 @@ static void worker_main(worker_ctx *w) {
     }
 
 sync:
-    barrier_wait(w->bar);
-    if (!w->failed) {
-        for (size_t k = 0; k < w->enc_iters; k++) {
-            if (gs_encode_u16(w->dict, w->input, w->ilen, &opts, tok, w->ilen, &nt) != GS_OK) {
-                fprintf(stderr, "worker %d encode failed\n", w->index);
-                w->failed = 1;
-                break;
+    for (int round = 0; round < w->rounds; round++) {
+        barrier_wait(w->bar);
+        double s = now_ns();
+        if (!w->failed) {
+            for (size_t k = 0; k < w->enc_iters; k++) {
+                if (gs_encode_u16(w->dict, w->input, w->ilen, &opts, tok, w->ilen, &nt) != GS_OK) {
+                    fprintf(stderr, "worker %d encode failed\n", w->index);
+                    w->failed = 1;
+                    break;
+                }
+                w->acc += tok[nt ? nt - 1 : 0];
             }
-            w->acc += tok[nt ? nt - 1 : 0];
         }
-    }
-    barrier_wait(w->bar);
+        double e = now_ns();
+        w->enc_start[round] = s;
+        w->enc_end[round] = e;
+        barrier_wait(w->bar);
 
-    if (!w->failed) {
-        for (size_t k = 0; k < w->dec_iters; k++) {
-            if (gs_decode_packed_into(w->dict, packed, plen, dst, w->ilen + GS_DECODE_HEADROOM, w->ilen) != GS_OK) {
-                fprintf(stderr, "worker %d packed decode failed\n", w->index);
-                w->failed = 1;
-                break;
+        s = now_ns();
+        if (!w->failed) {
+            for (size_t k = 0; k < w->dec_iters; k++) {
+                if (gs_decode_packed_into(w->dict, packed, plen, dst, w->ilen + GS_DECODE_HEADROOM, w->ilen) != GS_OK) {
+                    fprintf(stderr, "worker %d packed decode failed\n", w->index);
+                    w->failed = 1;
+                    break;
+                }
+                w->acc += dst[w->ilen - 1];
             }
-            w->acc += dst[w->ilen - 1];
         }
-    }
-    barrier_wait(w->bar);
+        e = now_ns();
+        w->pk_start[round] = s;
+        w->pk_end[round] = e;
+        barrier_wait(w->bar);
 
-    if (!w->failed) {
-        for (size_t k = 0; k < w->dec_iters; k++) {
-            if (gs_decode_u16_into(w->dict, tok, nt, dst, w->ilen + GS_DECODE_HEADROOM, (int64_t)w->ilen) != GS_OK) {
-                fprintf(stderr, "worker %d u16 decode failed\n", w->index);
-                w->failed = 1;
-                break;
+        s = now_ns();
+        if (!w->failed) {
+            for (size_t k = 0; k < w->dec_iters; k++) {
+                if (gs_decode_u16_into(w->dict, tok, nt, dst, w->ilen + GS_DECODE_HEADROOM, (int64_t)w->ilen) != GS_OK) {
+                    fprintf(stderr, "worker %d u16 decode failed\n", w->index);
+                    w->failed = 1;
+                    break;
+                }
+                w->acc += dst[w->ilen - 1];
             }
-            w->acc += dst[w->ilen - 1];
         }
+        e = now_ns();
+        w->in_start[round] = s;
+        w->in_end[round] = e;
+        barrier_wait(w->bar);
     }
-    barrier_wait(w->bar);
 
     free(dst);
     free(packed);
@@ -276,8 +296,9 @@ static void *worker_entry(void *p) {
 #endif
 
 int main(int argc, char **argv) {
-    if (argc != 6) {
-        fprintf(stderr, "usage: %s <dict.gsdc> <input> <threads> <enc_iters> <dec_iters>\n", argv[0]);
+    (void)now_ns();
+    if (argc != 6 && argc != 7) {
+        fprintf(stderr, "usage: %s <dict.gsdc> <input> <threads> <enc_iters> <dec_iters> [rounds]\n", argv[0]);
         return 2;
     }
     int threads = atoi(argv[3]);
@@ -289,12 +310,17 @@ int main(int argc, char **argv) {
     size_t dec_iters = (size_t)atoll(argv[5]);
     if (enc_iters < 1) enc_iters = 1;
     if (dec_iters < 1) dec_iters = 1;
+    int rounds = argc == 7 ? atoi(argv[6]) : 3;
+    if (rounds < 1 || rounds > 100) {
+        fprintf(stderr, "rounds must be in 1..100\n");
+        return 2;
+    }
 
     size_t dl = 0, il = 0;
     uint8_t *db = read_file(argv[1], &dl);
     uint8_t *ib = read_file(argv[2], &il);
-    if (!db || !ib) { fprintf(stderr, "cannot read dict or input\n"); return 1; }
-    if (il == 0) { fprintf(stderr, "input is empty\n"); return 1; }
+    if (!db || !ib) { free(db); free(ib); fprintf(stderr, "cannot read dict or input\n"); return 1; }
+    if (il == 0) { free(db); free(ib); fprintf(stderr, "input is empty\n"); return 1; }
     gs_dict *d = NULL;
     int r = gs_dict_from_bytes(db, dl, &d);
     free(db);
@@ -311,6 +337,7 @@ int main(int argc, char **argv) {
         work[i].ilen = il;
         work[i].enc_iters = enc_iters;
         work[i].dec_iters = dec_iters;
+        work[i].rounds = rounds;
         work[i].index = i;
         work[i].bar = &bar;
 #if defined(_WIN32)
@@ -327,14 +354,12 @@ int main(int argc, char **argv) {
 #endif
     }
 
-    barrier_wait(&bar); /* all workers are warmed and ready */
-    double t0 = now_ns();
-    barrier_wait(&bar); /* encode done */
-    double t1 = now_ns();
-    barrier_wait(&bar); /* packed decode done */
-    double t2 = now_ns();
-    barrier_wait(&bar); /* u16 decode done */
-    double t3 = now_ns();
+    for (int round = 0; round < rounds; round++) {
+        barrier_wait(&bar); /* all workers are warmed and ready */
+        barrier_wait(&bar); /* encode done, packed decode starts */
+        barrier_wait(&bar); /* packed decode done, u16 decode starts */
+        barrier_wait(&bar); /* u16 decode done */
+    }
 
     int failed = 0;
     for (int i = 0; i < threads; i++) {
@@ -345,8 +370,8 @@ int main(int argc, char **argv) {
         pthread_join(handles[i], NULL);
 #endif
         if (work[i].failed) failed = 1;
-        if (work[i].tokens != work[0].tokens || work[i].packed != work[0].packed ||
-            work[i].mode != work[0].mode) {
+        else if (work[i].tokens != work[0].tokens || work[i].packed != work[0].packed ||
+                 work[i].mode != work[0].mode) {
             fprintf(stderr, "worker %d metadata mismatch\n", i);
             failed = 1;
         }
@@ -361,18 +386,36 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    double enc_best_ns = DBL_MAX, pk_best_ns = DBL_MAX, in_best_ns = DBL_MAX;
+    for (int round = 0; round < rounds; round++) {
+        double es = DBL_MAX, ee = 0.0, ps = DBL_MAX, pe = 0.0, is = DBL_MAX, ie = 0.0;
+        for (int i = 0; i < threads; i++) {
+            if (work[i].enc_start[round] < es) es = work[i].enc_start[round];
+            if (work[i].enc_end[round] > ee) ee = work[i].enc_end[round];
+            if (work[i].pk_start[round] < ps) ps = work[i].pk_start[round];
+            if (work[i].pk_end[round] > pe) pe = work[i].pk_end[round];
+            if (work[i].in_start[round] < is) is = work[i].in_start[round];
+            if (work[i].in_end[round] > ie) ie = work[i].in_end[round];
+        }
+        if (ee > es && ee - es < enc_best_ns) enc_best_ns = ee - es;
+        if (pe > ps && pe - ps < pk_best_ns) pk_best_ns = pe - ps;
+        if (ie > is && ie - is < in_best_ns) in_best_ns = ie - is;
+    }
     double enc_bytes = (double)il * (double)threads * (double)enc_iters;
     double dec_bytes = (double)il * (double)threads * (double)dec_iters;
-    double enc_ns = t1 > t0 ? t1 - t0 : 1.0;
-    double pk_ns = t2 > t1 ? t2 - t1 : 1.0;
-    double in_ns = t3 > t2 ? t3 - t2 : 1.0;
+    if (enc_best_ns == DBL_MAX) enc_best_ns = 1.0;
+    if (pk_best_ns == DBL_MAX) pk_best_ns = 1.0;
+    if (in_best_ns == DBL_MAX) in_best_ns = 1.0;
     unsigned long long acc = 0;
     for (int i = 0; i < threads; i++) acc += work[i].acc;
 
-    printf("threads=%d bytes=%zu enc_gbs=%.3f pk_gbs=%.3f in_gbs=%.3f "
+    printf("threads=%d rounds=%d bytes=%zu enc_gbs=%.3f enc_bytes=%.0f "
+           "pk_gbs=%.3f pk_bytes=%.0f in_gbs=%.3f in_bytes=%.0f "
            "tokens=%zu packed=%zu mode=%02x acc=%llu\n",
-           threads, il,
-           enc_bytes / enc_ns, dec_bytes / pk_ns, dec_bytes / in_ns,
+           threads, rounds, il,
+           enc_bytes / enc_best_ns, enc_bytes,
+           dec_bytes / pk_best_ns, dec_bytes,
+           dec_bytes / in_best_ns, dec_bytes,
            work[0].tokens, work[0].packed, work[0].mode, acc);
 
     free(handles);
