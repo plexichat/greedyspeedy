@@ -253,7 +253,7 @@ It never chooses bitpack or ranked; request those explicitly with `0x03` or
 ## Benchmarks
 
 All figures below are single-core measurements from the `benchmark` job in
-GitHub Actions on `windows-latest` (AMD EPYC 7763 64-Core Processor), built
+GitHub Actions on `windows-latest` (AMD EPYC 9V74 80-Core Processor), built
 with CMake in Release mode (MSVC). The benchmark process has one thread,
 pinned to a single CPU core at highest priority.
 
@@ -294,16 +294,16 @@ Dictionaries: 16k and 32k BPE code vocabularies in `bench/data/`.
 
 | Dict | Input | Cycles/byte | MB/s |
 |---|---:|---:|---:|
-| code16 | enwik | 2.878 | 899.3 |
-| code16 | code | 2.565 | 1009.1 |
-| code16 | he | 2.344 | 1104.7 |
-| code16 | ar | 2.455 | 1054.4 |
-| code16 | req | 2.491 | 1042.2 |
-| code32 | enwik | 3.006 | 861.5 |
-| code32 | code | 2.587 | 1001.7 |
-| code32 | he | 2.358 | 1097.3 |
-| code32 | ar | 2.460 | 1052.3 |
-| code32 | req | 2.572 | 1009.1 |
+| code16 | enwik | 4.416 | 585.8 |
+| code16 | code | 4.042 | 640.1 |
+| code16 | he | 3.870 | 669.4 |
+| code16 | ar | 4.059 | 637.6 |
+| code16 | req | 4.125 | 628.0 |
+| code32 | enwik | 4.811 | 537.8 |
+| code32 | code | 4.132 | 626.5 |
+| code32 | he | 3.883 | 666.3 |
+| code32 | ar | 4.061 | 637.2 |
+| code32 | req | 4.369 | 593.0 |
 
 ### Detokenisation (auto pack mode)
 
@@ -312,16 +312,16 @@ tokens with `gs_decode_u16_into`. Both are zero-allocation APIs.
 
 | Dict | Input | Pack cycles/byte | Pack MB/s | u16 cycles/byte | u16 MB/s |
 |---|---:|---:|---:|---:|---:|
-| code16 | enwik | 0.365 | 7100.3 | 0.368 | 7046.9 |
-| code16 | code | 0.584 | 4436.2 | 0.587 | 4411.8 |
-| code16 | he | 0.640 | 4050.0 | 0.637 | 4062.2 |
-| code16 | ar | 0.612 | 4232.0 | 0.614 | 4218.0 |
-| code16 | req | 0.410 | 6329.8 | 0.408 | 6360.3 |
-| code32 | enwik | 0.406 | 6386.0 | 0.402 | 6439.6 |
-| code32 | code | 0.511 | 5059.4 | 0.508 | 5101.1 |
-| code32 | he | 0.477 | 5427.9 | 0.475 | 5443.5 |
-| code32 | ar | 0.462 | 5600.3 | 0.458 | 5643.5 |
-| code32 | req | 0.395 | 6565.4 | 0.389 | 6669.3 |
+| code16 | enwik | 0.505 | 5127.1 | 0.502 | 5158.0 |
+| code16 | code | 0.848 | 3056.4 | 0.842 | 3076.7 |
+| code16 | he | 0.905 | 2861.9 | 0.901 | 2874.5 |
+| code16 | ar | 0.873 | 2963.8 | 0.865 | 2985.5 |
+| code16 | req | 0.632 | 4108.5 | 0.620 | 4186.6 |
+| code32 | enwik | 0.536 | 4833.7 | 0.528 | 4901.4 |
+| code32 | code | 0.751 | 3443.9 | 0.744 | 3483.8 |
+| code32 | he | 0.676 | 3834.9 | 0.672 | 3851.8 |
+| code32 | ar | 0.664 | 3902.8 | 0.657 | 3943.3 |
+| code32 | req | 0.584 | 4446.8 | 0.589 | 4392.0 |
 
 The decode table uses the zero-allocation APIs (`gs_decode_packed_into`,
 `gs_decode_u16_into`). The allocation-returning wrappers (`gs_decode_tokens`,
