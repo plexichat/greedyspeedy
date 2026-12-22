@@ -7,6 +7,12 @@
 
 #define GS_RANK_SLOT_MIN_TOKENS 1024u
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define GS_DECODE_ALIGN __attribute__((aligned(64)))
+#else
+#  define GS_DECODE_ALIGN
+#endif
+
 void gs_rank_slots_free(gs_rank_slots *rs) {
     if (!rs) return;
     free(rs->blob);
@@ -302,14 +308,17 @@ typedef struct {
 
 /* Leaf batch loop: no calls, so both bounds and the slot pointers stay in
  * registers.  Returns at token end, a bound failure, or a token that is
- * invalid or longer than 15 bytes; the caller finishes with the tail. */
-static GS_NOINLINE void decode_slots_fast(const uint8_t *GS_RESTRICT slots,
-                                          decode_slots_state *st) {
-    const uint8_t *hi = slots + GS_SLOT_HI_OFF;
+ * invalid or longer than 15 bytes; the caller finishes with the tail.  The
+ * fixed 28/60-byte budget checks keep the bound branch independent of the
+ * slot loads; the checked tail handles the final tokens near the limit. */
+GS_DECODE_ALIGN static GS_NOINLINE void decode_slots_fast(const uint8_t *GS_RESTRICT slots,
+                                                          decode_slots_state *st) {
     const uint8_t *tp = st->tp;
     const uint8_t *tend = st->tend;
     uint8_t *op = st->op;
     const uint8_t *oend = st->oend;
+    uintptr_t safe28 = (uintptr_t)oend - 28u;
+    uintptr_t safe60 = (uintptr_t)oend - 60u;
     for (size_t b = (size_t)(tend - tp) >> 3; b; b--, tp += 8u) {
         uint32_t w0 = gs_rd32(tp), w1 = gs_rd32(tp + 4u);
         size_t id0 = (uint16_t)w0, id1 = w0 >> 16;
@@ -318,33 +327,29 @@ static GS_NOINLINE void decode_slots_fast(const uint8_t *GS_RESTRICT slots,
         uint64_t q1 = gs_rd64(slots + id1 * GS_SLOT_BYTES);
         uint64_t q2 = gs_rd64(slots + id2 * GS_SLOT_BYTES);
         uint64_t q3 = gs_rd64(slots + id3 * GS_SLOT_BYTES);
-        size_t l0 = (size_t)(q0 >> 56), l1 = (size_t)(q1 >> 56);
-        size_t l2 = (size_t)(q2 >> 56), l3 = (size_t)(q3 >> 56);
-        size_t lens_or = l0 | l1 | l2 | l3;
-        size_t l01 = l0 + l1;
-        size_t l012 = l01 + l2;
-        size_t sum = l012 + l3;
-        if (GS_LIKELY(lens_or <= 7u && op + sum <= oend)) {
-            uint8_t *p0 = op;
-            uint8_t *p1 = p0 + l0;
-            uint8_t *p2 = p0 + l01;
-            uint8_t *p3 = p0 + l012;
-            gs_wr64(p0, q0);
-            gs_wr64(p1, q1);
-            gs_wr64(p2, q2);
-            gs_wr64(p3, q3);
-            op = p0 + sum;
+        size_t lens_or = (size_t)((q0 | q1 | q2 | q3) >> 56);
+        if (GS_LIKELY(lens_or <= 7u && (uintptr_t)op <= safe28)) {
+            /* Destructive shifts avoid per-length register copies. */
+            uint8_t *p = op;
+            gs_wr64(p, q0);
+            p += (size_t)(q0 >> 56);
+            gs_wr64(p, q1);
+            p += (size_t)(q1 >> 56);
+            gs_wr64(p, q2);
+            p += (size_t)(q2 >> 56);
+            gs_wr64(p, q3);
+            op = p + (size_t)(q3 >> 56);
             continue;
         }
-        if (lens_or <= 15u && op + sum <= oend) {
+        if (lens_or <= 15u && (uintptr_t)op <= safe60) {
             uint8_t *p = op;
             for (size_t k = 0; k < 4u; k++) {
                 size_t id = gs_rd16(tp + k * 2u);
                 uint64_t q = gs_rd64(slots + id * GS_SLOT_BYTES);
-                size_t l = (size_t)(q >> 56);
                 gs_wr64(p, q);
+                size_t l = (size_t)(q >> 56);
                 if (GS_UNLIKELY(l > 7u)) {
-                    uint64_t h = gs_rd64(hi + id * GS_SLOT_BYTES);
+                    uint64_t h = gs_rd64(slots + GS_SLOT_HI_OFF + id * GS_SLOT_BYTES);
                     gs_wr64(p + 7u, h);
                 }
                 p += l;
@@ -399,7 +404,7 @@ static int decode_slots_loop(const uint8_t *GS_RESTRICT slots,
     return decode_slots_scalar_loop(slots, raw_ids, rank_count, d, tid_ptr, num_tokens, out_ptr, limit);
 }
 
-static int decode_le_into_slice(const gs_dict *d, const uint8_t *tid_ptr, size_t num_tokens,
+GS_DECODE_ALIGN static int decode_le_into_slice(const gs_dict *d, const uint8_t *tid_ptr, size_t num_tokens,
                                 uint8_t *dst, size_t dst_cap, size_t expected_len) {
     if (expected_len > GS_MAX_DECODE_BYTES)
         return gs_set_error(GS_ERR_INVALID, "decode expansion exceeds MAX_DECODE_BYTES");
