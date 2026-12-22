@@ -1,0 +1,16 @@
+# Full-benchmark request file.
+#
+# The full cross-tool matrix (benchmark:full: 5 corpora, tokdz L1-L5 at
+# 1+4 threads, raw zstd/xz/brotli, CSV + HTML report) normally runs only
+# on version tags and schedules. To run it on ANY branch push:
+#
+#   1. Add a request line below (anything that is not a # comment).
+#   2. Push. benchmark:full runs the matrix on that pipeline.
+#
+# Delete or comment out your line when the numbers are in, so later
+# pushes go back to skipping the matrix.
+#
+# Requests (newest last):
+# - (example) ratio check for the eu-32k dicts
+- full baseline on current main, all 5 corpora
+- rerun full baseline after folder-gate cleanup fix

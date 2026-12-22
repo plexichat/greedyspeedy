@@ -167,3 +167,33 @@ jobs:
           for f in fuzz_dict fuzz_pack fuzz_decode; do
             ./build-fuzz/$f -max_total_time=30 -max_len=65536 -timeout=10 fuzz/seeds
           done
+
+  benchmark:
+    name: Benchmark (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build benchmark
+        run: |
+          cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-bench --config Release --target gs_mbs
+      - name: Run benchmark
+        shell: bash
+        run: |
+          python bench/run_bench.py --runs 16 --bin build-bench/Release/gs_mbs.exe \
+            --case code16 bench/data/code16.gsdc bench/data/enwik300k.bin 100 400 \
+            --case code16 bench/data/code16.gsdc bench/data/code_sample.txt 40 150 \
+            --case code16 bench/data/code16.gsdc bench/data/he.txt 200 600 \
+            --case code16 bench/data/code16.gsdc bench/data/ar.txt 100 400 \
+            --case code16 bench/data/code16.gsdc bench/data/req.bin 8000 40000 \
+            --case code32 bench/data/code32.gsdc bench/data/enwik300k.bin 100 400 \
+            --case code32 bench/data/code32.gsdc bench/data/code_sample.txt 40 150 \
+            --case code32 bench/data/code32.gsdc bench/data/he.txt 200 600 \
+            --case code32 bench/data/code32.gsdc bench/data/ar.txt 100 400 \
+            --case code32 bench/data/code32.gsdc bench/data/req.bin 8000 40000 > benchmark.txt
+          cat benchmark.txt
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: benchmark.txt
