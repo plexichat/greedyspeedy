@@ -313,6 +313,76 @@ static GS_NOINLINE int decode_slots_tail(const uint8_t *GS_RESTRICT slots,
     return r;
 }
 
+typedef struct {
+    const uint8_t *tp;
+    const uint8_t *tend;
+    uint8_t *op;
+    const uint8_t *oend;
+} decode_slots_state;
+
+/* Leaf batch loop: no calls, so both bounds and the slot pointers stay in
+ * registers.  Returns at token end, a bound failure, or a token that is
+ * invalid or longer than 15 bytes; the caller finishes with the tail. */
+static GS_NOINLINE void decode_slots_fast(const uint8_t *GS_RESTRICT slots,
+                                          decode_slots_state *st) {
+    const uint8_t *hi = slots + GS_SLOT_HI_OFF;
+    const uint8_t *tp = st->tp;
+    const uint8_t *tend = st->tend;
+    uint8_t *op = st->op;
+    const uint8_t *oend = st->oend;
+    while (tp + 8u <= tend) {
+        uint32_t w0 = gs_rd32(tp), w1 = gs_rd32(tp + 4u);
+        size_t id0 = (uint16_t)w0, id1 = w0 >> 16;
+        size_t id2 = (uint16_t)w1, id3 = w1 >> 16;
+        uint64_t q0 = gs_rd64(slots + id0 * GS_SLOT_BYTES);
+        uint64_t q1 = gs_rd64(slots + id1 * GS_SLOT_BYTES);
+        uint64_t q2 = gs_rd64(slots + id2 * GS_SLOT_BYTES);
+        uint64_t q3 = gs_rd64(slots + id3 * GS_SLOT_BYTES);
+        size_t l0 = (size_t)(q0 >> 56), l1 = (size_t)(q1 >> 56);
+        size_t l2 = (size_t)(q2 >> 56), l3 = (size_t)(q3 >> 56);
+        size_t lens_or = l0 | l1 | l2 | l3;
+        size_t l01 = l0 + l1;
+        size_t l012 = l01 + l2;
+        size_t sum = l012 + l3;
+        if (GS_LIKELY(lens_or <= 7u && op + sum <= oend)) {
+            uint8_t *p0 = op;
+            uint8_t *p1 = p0 + l0;
+            uint8_t *p2 = p0 + l01;
+            uint8_t *p3 = p0 + l012;
+            gs_wr64(p0, q0);
+            gs_wr64(p1, q1);
+            gs_wr64(p2, q2);
+            gs_wr64(p3, q3);
+            op = p0 + sum;
+            tp += 8u;
+            continue;
+        }
+        if (lens_or <= 15u && op + sum <= oend) {
+            uint8_t *p = op;
+            for (size_t k = 0; k < 4u; k++) {
+                size_t id = gs_rd16(tp + k * 2u);
+                uint64_t q = gs_rd64(slots + id * GS_SLOT_BYTES);
+                size_t l = (size_t)(q >> 56);
+                if (GS_LIKELY(l <= 7u)) {
+                    gs_wr64(p, q);
+                    p += l;
+                } else {
+                    uint64_t h = gs_rd64(hi + id * GS_SLOT_BYTES);
+                    gs_wr64(p, (q & 0x00FFFFFFFFFFFFFFULL) | ((h & 0xFFu) << 56));
+                    if (l > 8u) gs_wr64(p + 8u, h >> 8);
+                    p += l;
+                }
+            }
+            op = p;
+            tp += 8u;
+            continue;
+        }
+        break;
+    }
+    st->tp = tp;
+    st->op = op;
+}
+
 /* Decodes 4 tokens per batch from padded decode slots.  `slots` is indexed
  * either by raw token id (raw_ids == NULL) or by rank; every u16 index is
  * valid.  Byte 7 of each slot is the token length; lengths 0..7 use the low
@@ -324,74 +394,25 @@ static int decode_slots_scalar_loop(const uint8_t *GS_RESTRICT slots,
                                     const gs_dict *GS_RESTRICT d,
                                     const uint8_t *GS_RESTRICT tid_ptr, size_t num_tokens,
                                     uint8_t *GS_RESTRICT out_ptr, size_t limit) {
-    const uint8_t *hi = slots + GS_SLOT_HI_OFF;
-    (void)raw_ids; (void)rank_count; (void)d;
-    const uint8_t *tp = tid_ptr;
-    const uint8_t *tend = tid_ptr + num_tokens * 2u;
-    uint8_t *op = out_ptr;
-    const uint8_t *oend = out_ptr + limit;
+    decode_slots_state st;
+    st.tp = tid_ptr;
+    st.tend = tid_ptr + num_tokens * 2u;
+    st.op = out_ptr;
+    st.oend = out_ptr + limit;
     for (;;) {
-        while (tp + 8u <= tend) {
-            uint32_t w0 = gs_rd32(tp), w1 = gs_rd32(tp + 4u);
-            size_t id0 = (uint16_t)w0, id1 = w0 >> 16;
-            size_t id2 = (uint16_t)w1, id3 = w1 >> 16;
-            uint64_t q0 = gs_rd64(slots + id0 * GS_SLOT_BYTES);
-            uint64_t q1 = gs_rd64(slots + id1 * GS_SLOT_BYTES);
-            uint64_t q2 = gs_rd64(slots + id2 * GS_SLOT_BYTES);
-            uint64_t q3 = gs_rd64(slots + id3 * GS_SLOT_BYTES);
-            size_t l0 = (size_t)(q0 >> 56), l1 = (size_t)(q1 >> 56);
-            size_t l2 = (size_t)(q2 >> 56), l3 = (size_t)(q3 >> 56);
-            size_t lens_or = l0 | l1 | l2 | l3;
-            size_t l01 = l0 + l1;
-            size_t l012 = l01 + l2;
-            size_t sum = l012 + l3;
-            if (GS_LIKELY(lens_or <= 7u && op + sum <= oend)) {
-                uint8_t *p0 = op;
-                uint8_t *p1 = p0 + l0;
-                uint8_t *p2 = p0 + l01;
-                uint8_t *p3 = p0 + l012;
-                gs_wr64(p0, q0);
-                gs_wr64(p1, q1);
-                gs_wr64(p2, q2);
-                gs_wr64(p3, q3);
-                op = p0 + sum;
-                tp += 8u;
-                continue;
-            }
-            if (lens_or <= 15u && op + sum <= oend) {
-                uint8_t *p = op;
-                for (size_t k = 0; k < 4u; k++) {
-                    size_t id = gs_rd16(tp + k * 2u);
-                    uint64_t q = gs_rd64(slots + id * GS_SLOT_BYTES);
-                    size_t l = (size_t)(q >> 56);
-                    if (GS_LIKELY(l <= 7u)) {
-                        gs_wr64(p, q);
-                        p += l;
-                    } else {
-                        uint64_t h = gs_rd64(hi + id * GS_SLOT_BYTES);
-                        gs_wr64(p, (q & 0x00FFFFFFFFFFFFFFULL) | ((h & 0xFFu) << 56));
-                        if (l > 8u) gs_wr64(p + 8u, h >> 8);
-                        p += l;
-                    }
-                }
-                op = p;
-                tp += 8u;
-                continue;
-            }
-            break;
-        }
-        size_t i = (size_t)(tp - tid_ptr) / 2u;
-        size_t pos = (size_t)(op - out_ptr);
+        decode_slots_fast(slots, &st);
+        size_t i = (size_t)(st.tp - tid_ptr) / 2u;
+        size_t pos = (size_t)(st.op - out_ptr);
         int r = decode_slots_tail(slots, raw_ids, rank_count, d, tid_ptr,
                                   &i, num_tokens, out_ptr, &pos, limit);
         if (r != GS_OK) return r;
-        op = out_ptr + pos;
+        st.op = out_ptr + pos;
         if (i >= num_tokens) break;
-        tp = tid_ptr + i * 2u;
+        st.tp = tid_ptr + i * 2u;
     }
-    if (op != oend)
+    if (st.op != out_ptr + limit)
         return gs_set_error(GS_ERR_INVALID, "decoded output length %zu != expected %zu",
-                            (size_t)(op - out_ptr), limit);
+                            (size_t)(st.op - out_ptr), limit);
     return GS_OK;
 }
 
