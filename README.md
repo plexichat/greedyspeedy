@@ -44,7 +44,7 @@ Requirements: a C11 compiler (`gcc` or `clang`), `make` on POSIX or
 
 ```sh
 make                 # builds gs_cli, test_gs, gs_bench, and gs_mbs
-make test            # runs the unit tests (1041 checks)
+make test            # runs the unit tests (1059 checks)
 make bench           # builds gs_bench and gs_mbs
 make tools           # builds fuzz_diff and gs_bench_chunks
 make fuzz-smoke      # runs the deterministic mutation smoke tests
@@ -210,7 +210,7 @@ It never chooses bitpack or ranked; request those explicitly with `0x03` or
 
 ## Tests and parity
 
-- `test_gs` runs 1041 checks covering dictionary construction, validation,
+- `test_gs` runs 1059 checks covering dictionary construction, validation,
   serialisation and hashes, encode/decode round trips, all strategies, all pack
   modes, training, evaluation, threading, parallel training and evaluation
   parity, `zdict` metadata preservation, and error paths.
@@ -225,6 +225,8 @@ It never chooses bitpack or ranked; request those explicitly with `0x03` or
   - CMake on Ubuntu, Windows, and macOS: build, unit tests, and install. On
     Ubuntu it also builds and tests the shared library, builds and runs an
     installed-package consumer, and checks pkg-config.
+  - A `benchmark` job on Windows builds `gs_mbs`, runs the 16-round benchmark
+    over `bench/data/`, and uploads `benchmark.txt`.
   - An ASan/UBSan build on Ubuntu: unit tests with leak detection, the fuzz
     smoke target, and a short `fuzz_diff` run (`test_gs`, `fuzz-smoke`,
     `fuzz_diff`).
@@ -248,9 +250,10 @@ It never chooses bitpack or ranked; request those explicitly with `0x03` or
 
 ## Benchmarks
 
-All figures below are single-core measurements on an AMD Ryzen 5 5600X on
-Windows. The benchmark process has one thread, pinned to a single CPU core at
-highest priority. It was built with GCC 16.1.0 using `-O3 -std=c11`.
+All figures below are single-core measurements from the `benchmark` job in
+GitHub Actions on `windows-latest`, built with CMake in Release mode (MSVC).
+The benchmark process has one thread, pinned to a single CPU core at highest
+priority.
 
 Each process warms the CPU, runs four timed blocks per operation, and reports
 the fastest block. Each table value is the best block over 16 pinned runs.
@@ -264,13 +267,15 @@ The harness is in the repository. `bench/gs_mbs.c` is the single-thread
 benchmark; it prints the fastest of four timed blocks for encode, packed
 decode, and u16 decode, and checks unpack and decode round trips.
 `bench/run_bench.py` runs each case repeatedly, checks that token count,
-packed size, and pack mode stay constant, and reports the best values. Build
-it with `make bench` and run, for example:
+packed size, and pack mode stay constant, and reports the best values. The CI
+`benchmark` job builds `gs_mbs` on `windows-latest`, runs all 10 cases against
+`bench/data/`, and uploads `benchmark.txt`. Build it locally with `make bench`
+and run, for example:
 
 ```sh
 python3 bench/run_bench.py --runs 16 \
-  --case code16 code16.gsdc enwik300k.bin 100 400 \
-  --case code16 code16.gsdc code_sample.txt 40 150
+  --case code16 bench/data/code16.gsdc bench/data/enwik300k.bin 100 400 \
+  --case code16 bench/data/code16.gsdc bench/data/code_sample.txt 40 150
 ```
 
 The script sets `GS_AFF=0x1` by default, which pins the process to CPU 0 on
@@ -278,24 +283,24 @@ Windows; `--affinity ""` disables pinning. On non-Windows systems core cycles
 are not available, so `Cycles/byte` prints `n/a` and `MB/s` uses the monotonic
 clock.
 
-Inputs: `enwik` = 300,000 B text, `code` = 886,879 B source sample,
-`he` = 148,935 B, `ar` = 426,800 B, `req` = 674 B request text.
-Dictionaries: 16k and 32k BPE code vocabularies.
+Inputs in `bench/data/`: `enwik` = 300,000 B text, `code` = 886,879 B source
+sample, `he` = 148,935 B, `ar` = 426,800 B, `req` = 674 B request text.
+Dictionaries: 16k and 32k BPE code vocabularies in `bench/data/`.
 
 ### Greedy encode
 
 | Dict | Input | Cycles/byte | MB/s |
 |---|---:|---:|---:|
-| code16 | enwik | 5.660 | 640.8 |
-| code16 | code | 5.300 | 687.7 |
-| code16 | he | 5.188 | 701.3 |
-| code16 | ar | 5.401 | 671.5 |
-| code16 | req | 5.027 | 735.6 |
-| code32 | enwik | 6.027 | 604.5 |
-| code32 | code | 5.366 | 676.7 |
-| code32 | he | 5.209 | 696.7 |
-| code32 | ar | 5.411 | 659.2 |
-| code32 | req | 5.111 | 723.8 |
+| code16 | enwik | 3.004 | 861.7 |
+| code16 | code | 2.673 | 968.4 |
+| code16 | he | 2.457 | 1054.8 |
+| code16 | ar | 2.568 | 1007.7 |
+| code16 | req | 2.659 | 973.9 |
+| code32 | enwik | 3.142 | 824.6 |
+| code32 | code | 2.636 | 982.9 |
+| code32 | he | 2.451 | 1056.6 |
+| code32 | ar | 2.517 | 1028.0 |
+| code32 | req | 2.738 | 948.3 |
 
 ### Detokenisation (auto pack mode)
 
@@ -304,16 +309,16 @@ tokens with `gs_decode_u16_into`. Both are zero-allocation APIs.
 
 | Dict | Input | Pack cycles/byte | Pack MB/s | u16 cycles/byte | u16 MB/s |
 |---|---:|---:|---:|---:|---:|
-| code16 | enwik | 1.189 | 3016.6 | 1.048 | 3357.6 |
-| code16 | code | 1.686 | 2080.1 | 1.703 | 2091.5 |
-| code16 | he | 1.706 | 2051.1 | 1.708 | 2101.1 |
-| code16 | ar | 1.671 | 2142.8 | 1.640 | 2138.5 |
-| code16 | req | 0.966 | 3711.2 | 0.985 | 3728.1 |
-| code32 | enwik | 1.292 | 2750.4 | 1.246 | 2813.4 |
-| code32 | code | 1.518 | 2318.8 | 1.489 | 2382.3 |
-| code32 | he | 1.301 | 2782.6 | 1.287 | 2773.8 |
-| code32 | ar | 1.267 | 2820.6 | 1.239 | 2869.5 |
-| code32 | req | 1.065 | 3387.8 | 1.080 | 3425.1 |
+| code16 | enwik | 0.380 | 6809.7 | 0.380 | 6821.4 |
+| code16 | code | 0.615 | 4213.4 | 0.610 | 4242.1 |
+| code16 | he | 0.666 | 3886.8 | 0.662 | 3912.3 |
+| code16 | ar | 0.638 | 4060.5 | 0.634 | 4082.6 |
+| code16 | req | 0.438 | 5930.6 | 0.435 | 5972.1 |
+| code32 | enwik | 0.419 | 6180.5 | 0.415 | 6242.9 |
+| code32 | code | 0.521 | 4967.1 | 0.517 | 5006.0 |
+| code32 | he | 0.494 | 5240.4 | 0.494 | 5231.8 |
+| code32 | ar | 0.470 | 5507.3 | 0.471 | 5493.6 |
+| code32 | req | 0.417 | 6231.1 | 0.414 | 6272.0 |
 
 The decode table uses the zero-allocation APIs (`gs_decode_packed_into`,
 `gs_decode_u16_into`). The allocation-returning wrappers (`gs_decode_tokens`,
@@ -370,8 +375,9 @@ distinct requests give. Use many different chunks (`gs_bench_chunks`).
   SHA-256, Unicode tables, and embedded rank tables.
 - `tools/gs_cli.c` - command-line utility.
 - `bench/gs_bench.c` - portable encode benchmark (`gs_bench <dict> <input> <iters> [strategy lookahead beam]`).
-- `bench/gs_mbs.c`, `bench/run_bench.py` - single-core cycles/byte and MB/s
-  harness used for the tables above.
+- `bench/gs_mbs.c`, `bench/run_bench.py`, `bench/data/` - single-core
+  cycles/byte and MB/s harness, benchmark inputs, and dictionaries used for
+  the tables above.
 - `bench/gs_bench_chunks.c` - encode benchmark over many distinct chunks
   (`make tools`).
 - `fuzz/` - libFuzzer targets (`fuzz_dict.c`, `fuzz_pack.c`, `fuzz_decode.c`),

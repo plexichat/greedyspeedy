@@ -172,6 +172,11 @@ static void test_in_memory_tokens_dict(void) {
     CHECK(memcmp(ibuf, "abcdef", 6) == 0);
     CHECK(gs_decode_u16_into(d, tok, nt, ibuf, sizeof(ibuf), 5) == GS_ERR_INVALID);
     CHECK(gs_decode_u16_into(d, tok, nt, ibuf, 4, -1) == GS_ERR_INVALID);
+    for (size_t cap = 6; cap < 6 + GS_DECODE_HEADROOM; cap++)
+        CHECK(gs_decode_u16_into(d, tok, nt, ibuf, cap, -1) == GS_ERR_INVALID);
+    memset(ibuf, 0, sizeof(ibuf));
+    CHECK(gs_decode_u16_into(d, tok, nt, ibuf, 6 + GS_DECODE_HEADROOM, -1) == GS_OK);
+    CHECK(memcmp(ibuf, "abcdef", 6) == 0);
     CHECK(gs_decode_u16_into(d, tok, nt, ibuf, sizeof(ibuf), (int64_t)GS_MAX_DECODE_BYTES + 1) == GS_ERR_INVALID);
 
     /* caller-buffer encode, including capacity failure */

@@ -147,12 +147,22 @@ static int compute_decoded_len_impl(const gs_dict *d, const void *ptr, size_t n_
     return GS_OK;
 }
 
-/* Fast length sum over token_lens (16 KiB, L1-resident): one byte load
- * per token with four independent accumulators and no per-token data
- * branches.  Out-of-range ids and escapes (length 255) fall back to the
- * fully checked implementation, which validates and computes escape
- * lengths.  This replaces a branchy three-way per-token walk over
- * token_lens/descs that cost several times the decode itself. */
+/* Fast length sum over token_lens: one byte load per token with four
+ * independent accumulators and no per-token data branches.  Out-of-range ids
+ * and escapes (length 255) fall back to the fully checked implementation,
+ * which validates and computes escape lengths. */
+static inline size_t len_token_id(const uint8_t *p, size_t i, int le16) {
+    uint16_t v;
+    memcpy(&v, p + i * 2u, sizeof(v));
+#if !GS_LITTLE_ENDIAN
+    if (le16)
+        return gs_rd16(p + i * 2u);
+#else
+    (void)le16;
+#endif
+    return v;
+}
+
 static int compute_len_slots(const gs_dict *d, const uint8_t *tid_ptr, size_t n_tokens,
                              int le16, size_t *out_len) {
     const uint8_t *tlens = d->token_lens;
@@ -162,10 +172,10 @@ static int compute_len_slots(const gs_dict *d, const uint8_t *tid_ptr, size_t n_
     uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
     size_t i = 0;
     for (; i + 3u < n_tokens; i += 4u) {
-        size_t id0 = gs_rd16(tid_ptr + i * 2u);
-        size_t id1 = gs_rd16(tid_ptr + (i + 1u) * 2u);
-        size_t id2 = gs_rd16(tid_ptr + (i + 2u) * 2u);
-        size_t id3 = gs_rd16(tid_ptr + (i + 3u) * 2u);
+        size_t id0 = len_token_id(tid_ptr, i, le16);
+        size_t id1 = len_token_id(tid_ptr, i + 1u, le16);
+        size_t id2 = len_token_id(tid_ptr, i + 2u, le16);
+        size_t id3 = len_token_id(tid_ptr, i + 3u, le16);
         if (GS_UNLIKELY(id0 >= vocab || id1 >= vocab || id2 >= vocab || id3 >= vocab))
             return compute_decoded_len_impl(d, tid_ptr, n_tokens, le16, out_len);
         size_t l0 = tlens[id0];
@@ -180,7 +190,7 @@ static int compute_len_slots(const gs_dict *d, const uint8_t *tid_ptr, size_t n_
         t3 += l3;
     }
     for (; i < n_tokens; i++) {
-        size_t id = gs_rd16(tid_ptr + i * 2u);
+        size_t id = len_token_id(tid_ptr, i, le16);
         if (GS_UNLIKELY(id >= vocab))
             return compute_decoded_len_impl(d, tid_ptr, n_tokens, le16, out_len);
         size_t l = tlens[id];
@@ -273,8 +283,12 @@ static int decode_full_loop_checked(const gs_dict *d, const uint8_t *tid_ptr,
             if (r != GS_OK) return r;
         }
     }
-    if (exact_known && pos != limit)
-        return gs_set_error(GS_ERR_INVALID, "decoded output length %zu != expected %zu", pos, limit);
+    if (exact_known) {
+        if (pos != limit)
+            return gs_set_error(GS_ERR_INVALID, "decoded output length %zu != expected %zu", pos, limit);
+    } else if (pos > limit) {
+        return gs_set_error(GS_ERR_INVALID, "decode destination slice lacks tail headroom");
+    }
     return GS_OK;
 }
 
@@ -383,8 +397,8 @@ GS_DECODE_ALIGN static GS_NOINLINE void decode_slots_fast_long(const uint8_t *GS
     const uint8_t *tend = st->tend;
     uint8_t *op = st->op;
     const uint8_t *oend = st->oend;
-    const uint8_t *safe = oend - 76u;
-    for (size_t b = (size_t)(tend - tp) >> 3; b && op <= safe; b--, tp += 8u) {
+    uintptr_t safe = (uintptr_t)oend - 76u;
+    for (size_t b = (size_t)(tend - tp) >> 3; b && (uintptr_t)op <= safe; b--, tp += 8u) {
         uint32_t w0 = gs_rd32(tp), w1 = gs_rd32(tp + 4u);
         size_t id0 = (uint16_t)w0, id1 = w0 >> 16;
         size_t id2 = (uint16_t)w1, id3 = w1 >> 16;
@@ -528,9 +542,13 @@ static int decode_slots_scalar_loop(const uint8_t *GS_RESTRICT slots,
         if (i >= num_tokens) break;
         st.tp = tid_ptr + i * 2u;
     }
-    if (exact_known && st.op != out_ptr + limit)
-        return gs_set_error(GS_ERR_INVALID, "decoded output length %zu != expected %zu",
-                            (size_t)(st.op - out_ptr), limit);
+    if (exact_known) {
+        if (st.op != out_ptr + limit)
+            return gs_set_error(GS_ERR_INVALID, "decoded output length %zu != expected %zu",
+                                (size_t)(st.op - out_ptr), limit);
+    } else if (st.op > out_ptr + limit) {
+        return gs_set_error(GS_ERR_INVALID, "decode destination slice lacks tail headroom");
+    }
     return GS_OK;
 }
 
