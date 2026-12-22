@@ -172,6 +172,8 @@ jobs:
     name: Benchmark (windows-latest)
     needs: decode-ab
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
       - name: Build benchmark
@@ -203,6 +205,17 @@ jobs:
         with:
           name: benchmark-results
           path: benchmark.txt
+      - name: Update README benchmark tables
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          python bench/update_readme.py benchmark.txt
+          if git diff --quiet -- README.md; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "Refresh benchmark tables from CI [skip ci]"
+          git push
 
   decode-ab:
     name: Decode A/B check (windows-latest)

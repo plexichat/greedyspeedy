@@ -226,9 +226,12 @@ It never chooses bitpack or ranked; request those explicitly with `0x03` or
     Ubuntu it also builds and tests the shared library, builds and runs an
     installed-package consumer, and checks pkg-config.
   - A `benchmark` job on Windows builds `gs_mbs`, runs the 16-round benchmark
-    over `bench/data/`, and uploads `benchmark.txt`.
+    over `bench/data/`, uploads `benchmark.txt`, and on pushes to `main` updates
+    the README benchmark tables and runner CPU model.
   - A `decode-ab` job on Windows compares current decode against the previous
-    decode baseline and uploads the paired A/B ratios.
+    decode baseline and uploads the paired A/B ratios. It fails if the known
+    median ratio is above 1.02, the unknown median is above 0.50, or the worst
+    unknown case is above 0.60.
   - An ASan/UBSan build on Ubuntu: unit tests with leak detection, the fuzz
     smoke target, and a short `fuzz_diff` run (`test_gs`, `fuzz-smoke`,
     `fuzz_diff`).
@@ -260,10 +263,11 @@ pinned to a single CPU core at highest priority.
 Each process warms the CPU, runs four timed blocks per operation, and reports
 the fastest block. Each table value is the best block over 16 pinned runs.
 `Cycles/byte` is CPU core cycles per processed byte from
-`QueryThreadCycleTime` (lower is better). `MB/s` is absolute throughput from
-`QueryPerformanceCounter` wall-clock time, where 1 MB = 1,000,000 bytes (higher
-is better). Absolute MB/s depends on the CPU clock; cycles/byte does not. Token
-counts, decoded bytes, and packed mode bytes were checked in every run.
+`QueryThreadCycleTime` (lower is better). `GB/s` is absolute throughput from
+`QueryPerformanceCounter` wall-clock time, where 1 GB = 1,000,000,000 bytes
+(higher is better). Absolute GB/s depends on the CPU clock; cycles/byte does
+not. Token counts, decoded bytes, and packed mode bytes were checked in every
+run.
 
 The harness is in the repository. `bench/gs_mbs.c` is the single-thread
 benchmark; it prints the fastest of four timed blocks for encode, packed
@@ -271,7 +275,8 @@ decode, and u16 decode, and checks unpack and decode round trips.
 `bench/run_bench.py` runs each case repeatedly, checks that token count,
 packed size, and pack mode stay constant, and reports the best values. The CI
 `benchmark` job builds `gs_mbs` on `windows-latest`, runs all 10 cases against
-`bench/data/`, and uploads `benchmark.txt`. Build it locally with `make bench`
+`bench/data/`, uploads `benchmark.txt`, and updates the tables in this file with
+`bench/update_readme.py`. Build it locally with `make bench`
 and run, for example:
 
 ```sh
@@ -284,7 +289,8 @@ The script sets `GS_AFF=0x1` by default, which pins the process to CPU 0 on
 Windows; `--affinity ""` disables pinning. Set `GS_DECODE_UNKNOWN=1` to time
 u16 decode with `expected_len = -1`; the CI A/B job uses that mode to check
 the fused unknown-length path. On non-Windows systems core cycles are not
-available, so `Cycles/byte` prints `n/a` and `MB/s` uses the monotonic clock.
+available, so `Cycles/byte` prints `n/a` and throughput uses the monotonic
+clock.
 
 Inputs in `bench/data/`: `enwik` = 300,000 B text, `code` = 886,879 B source
 sample, `he` = 148,935 B, `ar` = 426,800 B, `req` = 674 B request text.
@@ -292,36 +298,36 @@ Dictionaries: 16k and 32k BPE code vocabularies in `bench/data/`.
 
 ### Greedy encode
 
-| Dict | Input | Cycles/byte | MB/s |
+| Dict | Input | Cycles/byte | GB/s |
 |---|---:|---:|---:|
-| code16 | enwik | 4.416 | 585.8 |
-| code16 | code | 4.042 | 640.1 |
-| code16 | he | 3.870 | 669.4 |
-| code16 | ar | 4.059 | 637.6 |
-| code16 | req | 4.125 | 628.0 |
-| code32 | enwik | 4.811 | 537.8 |
-| code32 | code | 4.132 | 626.5 |
-| code32 | he | 3.883 | 666.3 |
-| code32 | ar | 4.061 | 637.2 |
-| code32 | req | 4.369 | 593.0 |
+| code16 | enwik | 4.416 | 0.586 |
+| code16 | code | 4.042 | 0.640 |
+| code16 | he | 3.870 | 0.669 |
+| code16 | ar | 4.059 | 0.638 |
+| code16 | req | 4.125 | 0.628 |
+| code32 | enwik | 4.811 | 0.538 |
+| code32 | code | 4.132 | 0.626 |
+| code32 | he | 3.883 | 0.666 |
+| code32 | ar | 4.061 | 0.637 |
+| code32 | req | 4.369 | 0.593 |
 
 ### Detokenisation (auto pack mode)
 
 `pack` decodes a packed stream with `gs_decode_packed_into`; `u16` decodes u16
 tokens with `gs_decode_u16_into`. Both are zero-allocation APIs.
 
-| Dict | Input | Pack cycles/byte | Pack MB/s | u16 cycles/byte | u16 MB/s |
+| Dict | Input | Pack cycles/byte | Pack GB/s | u16 cycles/byte | u16 GB/s |
 |---|---:|---:|---:|---:|---:|
-| code16 | enwik | 0.505 | 5127.1 | 0.502 | 5158.0 |
-| code16 | code | 0.848 | 3056.4 | 0.842 | 3076.7 |
-| code16 | he | 0.905 | 2861.9 | 0.901 | 2874.5 |
-| code16 | ar | 0.873 | 2963.8 | 0.865 | 2985.5 |
-| code16 | req | 0.632 | 4108.5 | 0.620 | 4186.6 |
-| code32 | enwik | 0.536 | 4833.7 | 0.528 | 4901.4 |
-| code32 | code | 0.751 | 3443.9 | 0.744 | 3483.8 |
-| code32 | he | 0.676 | 3834.9 | 0.672 | 3851.8 |
-| code32 | ar | 0.664 | 3902.8 | 0.657 | 3943.3 |
-| code32 | req | 0.584 | 4446.8 | 0.589 | 4392.0 |
+| code16 | enwik | 0.505 | 5.127 | 0.502 | 5.158 |
+| code16 | code | 0.848 | 3.056 | 0.842 | 3.077 |
+| code16 | he | 0.905 | 2.862 | 0.901 | 2.874 |
+| code16 | ar | 0.873 | 2.964 | 0.865 | 2.986 |
+| code16 | req | 0.632 | 4.109 | 0.620 | 4.187 |
+| code32 | enwik | 0.536 | 4.834 | 0.528 | 4.901 |
+| code32 | code | 0.751 | 3.444 | 0.744 | 3.484 |
+| code32 | he | 0.676 | 3.835 | 0.672 | 3.852 |
+| code32 | ar | 0.664 | 3.903 | 0.657 | 3.943 |
+| code32 | req | 0.584 | 4.447 | 0.589 | 4.392 |
 
 The decode table uses the zero-allocation APIs (`gs_decode_packed_into`,
 `gs_decode_u16_into`). The allocation-returning wrappers (`gs_decode_tokens`,
@@ -379,7 +385,7 @@ distinct requests give. Use many different chunks (`gs_bench_chunks`).
 - `tools/gs_cli.c` - command-line utility.
 - `bench/gs_bench.c` - portable encode benchmark (`gs_bench <dict> <input> <iters> [strategy lookahead beam]`).
 - `bench/gs_mbs.c`, `bench/run_bench.py`, `bench/data/` - single-core
-  cycles/byte and MB/s harness, benchmark inputs, and dictionaries used for
+  cycles/byte and throughput harness, benchmark inputs, and dictionaries used for
   the tables above.
 - `bench/gs_bench_chunks.c` - encode benchmark over many distinct chunks
   (`make tools`).
