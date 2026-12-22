@@ -147,14 +147,62 @@ static int compute_decoded_len_impl(const gs_dict *d, const void *ptr, size_t n_
     return GS_OK;
 }
 
+/* Fast length sum over token_lens (16 KiB, L1-resident): one byte load
+ * per token with four independent accumulators and no per-token data
+ * branches.  Out-of-range ids and escapes (length 255) fall back to the
+ * fully checked implementation, which validates and computes escape
+ * lengths.  This replaces a branchy three-way per-token walk over
+ * token_lens/descs that cost several times the decode itself. */
+static int compute_len_slots(const gs_dict *d, const uint8_t *tid_ptr, size_t n_tokens,
+                             int le16, size_t *out_len) {
+    const uint8_t *tlens = d->token_lens;
+    const size_t vocab = d->vocab_size;
+    if (!tlens)
+        return compute_decoded_len_impl(d, tid_ptr, n_tokens, le16, out_len);
+    uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+    size_t i = 0;
+    for (; i + 3u < n_tokens; i += 4u) {
+        size_t id0 = gs_rd16(tid_ptr + i * 2u);
+        size_t id1 = gs_rd16(tid_ptr + (i + 1u) * 2u);
+        size_t id2 = gs_rd16(tid_ptr + (i + 2u) * 2u);
+        size_t id3 = gs_rd16(tid_ptr + (i + 3u) * 2u);
+        if (GS_UNLIKELY(id0 >= vocab || id1 >= vocab || id2 >= vocab || id3 >= vocab))
+            return compute_decoded_len_impl(d, tid_ptr, n_tokens, le16, out_len);
+        size_t l0 = tlens[id0];
+        size_t l1 = tlens[id1];
+        size_t l2 = tlens[id2];
+        size_t l3 = tlens[id3];
+        if (GS_UNLIKELY((l0 | l1 | l2 | l3) >= 255u))
+            return compute_decoded_len_impl(d, tid_ptr, n_tokens, le16, out_len);
+        t0 += l0;
+        t1 += l1;
+        t2 += l2;
+        t3 += l3;
+    }
+    for (; i < n_tokens; i++) {
+        size_t id = gs_rd16(tid_ptr + i * 2u);
+        if (GS_UNLIKELY(id >= vocab))
+            return compute_decoded_len_impl(d, tid_ptr, n_tokens, le16, out_len);
+        size_t l = tlens[id];
+        if (GS_UNLIKELY(l >= 255u))
+            return compute_decoded_len_impl(d, tid_ptr, n_tokens, le16, out_len);
+        t0 += l;
+    }
+    uint64_t total = t0 + t1 + t2 + t3;
+    if (total > GS_MAX_DECODE_BYTES)
+        return gs_set_error(GS_ERR_INVALID, "decode expansion exceeds MAX_DECODE_BYTES");
+    *out_len = (size_t)total;
+    return GS_OK;
+}
+
 static int compute_decoded_len_u16(const gs_dict *d, const uint16_t *tokens, size_t n_tokens,
                                    size_t *out_len) {
-    return compute_decoded_len_impl(d, tokens, n_tokens, 0, out_len);
+    return compute_len_slots(d, (const uint8_t *)tokens, n_tokens, 0, out_len);
 }
 
 static int compute_decoded_len_le(const gs_dict *d, const uint8_t *body, size_t n_tokens,
                                   size_t *out_len) {
-    return compute_decoded_len_impl(d, body, n_tokens, 1, out_len);
+    return compute_len_slots(d, body, n_tokens, 1, out_len);
 }
 
 /* ---------------- escape copy helper ---------------- */
@@ -191,7 +239,8 @@ GS_ALWAYS_INLINE int copy_escape_token(const gs_token_desc *descs, const uint32_
 /* ---------------- scalar fallback loop (with +16 headroom) ---------------- */
 
 static int decode_full_loop_checked(const gs_dict *d, const uint8_t *tid_ptr,
-                                    size_t num_tokens, uint8_t *out_ptr, size_t limit) {
+                                    size_t num_tokens, uint8_t *out_ptr, size_t limit,
+                                    int exact_known) {
     const size_t vocab = d->vocab_size;
     const uint8_t *tlens = d->token_lens;
     const uint32_t *inline4 = d->inline4;
@@ -224,7 +273,7 @@ static int decode_full_loop_checked(const gs_dict *d, const uint8_t *tid_ptr,
             if (r != GS_OK) return r;
         }
     }
-    if (pos != limit)
+    if (exact_known && pos != limit)
         return gs_set_error(GS_ERR_INVALID, "decoded output length %zu != expected %zu", pos, limit);
     return GS_OK;
 }
@@ -307,12 +356,73 @@ typedef struct {
 } decode_slots_state;
 
 /* Leaf batch loop: no calls, so both bounds and the slot pointers stay in
- * registers.  Returns at token end, a bound failure, or a token that is
- * invalid or longer than 15 bytes; the caller finishes with the tail.  The
- * fixed 28/60-byte budget checks keep the bound branch independent of the
- * slot loads; the checked tail handles the final tokens near the limit. */
-GS_DECODE_ALIGN static GS_NOINLINE void decode_slots_fast(const uint8_t *GS_RESTRICT slots,
-                                                          decode_slots_state *st) {
+ * registers.  Two loop versions are provided and selected per call by the
+ * average token length (decoded length / token count), which correlates
+ * with the fraction of long (8..15 byte) tokens:
+ *
+ *  - decode_slots_fast_long: single path with per-token high-table
+ *    branches.  Best when long tokens are common (English text, ~9%):
+ *    a batch-level short/long branch would mispredict on ~32% of batches.
+ *  - decode_slots_fast_short: batch-level short/long split with an inline
+ *    high-table path.  Best when long tokens are rare (source code, ~1%):
+ *    the batch branch is then almost always taken the same way and the
+ *    per-token branches of the long version cost more than they save.
+ *
+ * Both versions issue all four slot loads up front (memory-level
+ * parallelism), handle lengths 8..15 inline instead of bailing to the
+ * tail, and return at token end, at the output-bound region, or when a
+ * batch contains an escape / invalid slot (length 255); the caller
+ * finishes with the checked tail.  The bound checks use the worst-case
+ * batch output (4*15=60 bytes plus headroom slack), so overlapping stores
+ * never leave the destination.  High-table ids are re-read from tp (still
+ * pointing at this batch) so the token ids stay out of the register set
+ * on the common all-short path. */
+GS_DECODE_ALIGN static GS_NOINLINE void decode_slots_fast_long(const uint8_t *GS_RESTRICT slots,
+                                                                decode_slots_state *st) {
+    const uint8_t *tp = st->tp;
+    const uint8_t *tend = st->tend;
+    uint8_t *op = st->op;
+    const uint8_t *oend = st->oend;
+    const uint8_t *safe = oend - 76u;
+    for (size_t b = (size_t)(tend - tp) >> 3; b && op <= safe; b--, tp += 8u) {
+        uint32_t w0 = gs_rd32(tp), w1 = gs_rd32(tp + 4u);
+        size_t id0 = (uint16_t)w0, id1 = w0 >> 16;
+        size_t id2 = (uint16_t)w1, id3 = w1 >> 16;
+        uint64_t q0 = gs_rd64(slots + id0 * GS_SLOT_BYTES);
+        uint64_t q1 = gs_rd64(slots + id1 * GS_SLOT_BYTES);
+        uint64_t q2 = gs_rd64(slots + id2 * GS_SLOT_BYTES);
+        uint64_t q3 = gs_rd64(slots + id3 * GS_SLOT_BYTES);
+        size_t lens_or = (size_t)((q0 | q1 | q2 | q3) >> 56);
+        if (GS_UNLIKELY(lens_or > 15u))
+            break;
+        uint8_t *p = op;
+        gs_wr64(p, q0);
+        size_t l0 = (size_t)(q0 >> 56);
+        if (GS_UNLIKELY(l0 > 7u))
+            gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp) * GS_SLOT_BYTES));
+        p += l0;
+        gs_wr64(p, q1);
+        size_t l1 = (size_t)(q1 >> 56);
+        if (GS_UNLIKELY(l1 > 7u))
+            gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp + 2u) * GS_SLOT_BYTES));
+        p += l1;
+        gs_wr64(p, q2);
+        size_t l2 = (size_t)(q2 >> 56);
+        if (GS_UNLIKELY(l2 > 7u))
+            gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp + 4u) * GS_SLOT_BYTES));
+        p += l2;
+        gs_wr64(p, q3);
+        size_t l3 = (size_t)(q3 >> 56);
+        if (GS_UNLIKELY(l3 > 7u))
+            gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp + 6u) * GS_SLOT_BYTES));
+        op = p + l3;
+    }
+    st->tp = tp;
+    st->op = op;
+}
+
+GS_DECODE_ALIGN static GS_NOINLINE void decode_slots_fast_short(const uint8_t *GS_RESTRICT slots,
+                                                                 decode_slots_state *st) {
     const uint8_t *tp = st->tp;
     const uint8_t *tend = st->tend;
     uint8_t *op = st->op;
@@ -329,7 +439,6 @@ GS_DECODE_ALIGN static GS_NOINLINE void decode_slots_fast(const uint8_t *GS_REST
         uint64_t q3 = gs_rd64(slots + id3 * GS_SLOT_BYTES);
         size_t lens_or = (size_t)((q0 | q1 | q2 | q3) >> 56);
         if (GS_LIKELY(lens_or <= 7u && (uintptr_t)op <= safe28)) {
-            /* Destructive shifts avoid per-length register copies. */
             uint8_t *p = op;
             gs_wr64(p, q0);
             p += (size_t)(q0 >> 56);
@@ -343,18 +452,26 @@ GS_DECODE_ALIGN static GS_NOINLINE void decode_slots_fast(const uint8_t *GS_REST
         }
         if (lens_or <= 15u && (uintptr_t)op <= safe60) {
             uint8_t *p = op;
-            for (size_t k = 0; k < 4u; k++) {
-                size_t id = gs_rd16(tp + k * 2u);
-                uint64_t q = gs_rd64(slots + id * GS_SLOT_BYTES);
-                gs_wr64(p, q);
-                size_t l = (size_t)(q >> 56);
-                if (GS_UNLIKELY(l > 7u)) {
-                    uint64_t h = gs_rd64(slots + GS_SLOT_HI_OFF + id * GS_SLOT_BYTES);
-                    gs_wr64(p + 7u, h);
-                }
-                p += l;
-            }
-            op = p;
+            gs_wr64(p, q0);
+            size_t l0 = (size_t)(q0 >> 56);
+            if (GS_UNLIKELY(l0 > 7u))
+                gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp) * GS_SLOT_BYTES));
+            p += l0;
+            gs_wr64(p, q1);
+            size_t l1 = (size_t)(q1 >> 56);
+            if (GS_UNLIKELY(l1 > 7u))
+                gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp + 2u) * GS_SLOT_BYTES));
+            p += l1;
+            gs_wr64(p, q2);
+            size_t l2 = (size_t)(q2 >> 56);
+            if (GS_UNLIKELY(l2 > 7u))
+                gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp + 4u) * GS_SLOT_BYTES));
+            p += l2;
+            gs_wr64(p, q3);
+            size_t l3 = (size_t)(q3 >> 56);
+            if (GS_UNLIKELY(l3 > 7u))
+                gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp + 6u) * GS_SLOT_BYTES));
+            op = p + l3;
             continue;
         }
         break;
@@ -373,14 +490,35 @@ static int decode_slots_scalar_loop(const uint8_t *GS_RESTRICT slots,
                                     const uint8_t *GS_RESTRICT raw_ids, size_t rank_count,
                                     const gs_dict *GS_RESTRICT d,
                                     const uint8_t *GS_RESTRICT tid_ptr, size_t num_tokens,
-                                    uint8_t *GS_RESTRICT out_ptr, size_t limit) {
+                                    uint8_t *GS_RESTRICT out_ptr, size_t limit,
+                                    int exact_known) {
     decode_slots_state st;
     st.tp = tid_ptr;
     st.tend = tid_ptr + num_tokens * 2u;
     st.op = out_ptr;
     st.oend = out_ptr + limit;
+    /* Average token length predicts the long-token fraction: above ~3
+     * bytes/token the per-token-branch loop wins, below it the
+     * batch-split loop wins.  With an exact length this is one
+     * multiply+compare; for fused (unknown-length) decodes the first
+     * tokens are sampled instead (which also warms the slot cache). */
+    int use_long;
+    if (exact_known) {
+        use_long = (limit > 3u * num_tokens);
+    } else {
+        size_t sample = num_tokens < 24u ? num_tokens : 24u;
+        size_t sum = 0;
+        for (size_t k = 0; k < sample; k++) {
+            size_t l = slots[(size_t)gs_rd16(tid_ptr + k * 2u) * GS_SLOT_BYTES + 7u];
+            sum += (l > 15u ? 16u : l);
+        }
+        use_long = (sum > 3u * sample);
+    }
     for (;;) {
-        decode_slots_fast(slots, &st);
+        if (use_long)
+            decode_slots_fast_long(slots, &st);
+        else
+            decode_slots_fast_short(slots, &st);
         size_t i = (size_t)(st.tp - tid_ptr) / 2u;
         size_t pos = (size_t)(st.op - out_ptr);
         int r = decode_slots_tail(slots, raw_ids, rank_count, d, tid_ptr,
@@ -390,7 +528,7 @@ static int decode_slots_scalar_loop(const uint8_t *GS_RESTRICT slots,
         if (i >= num_tokens) break;
         st.tp = tid_ptr + i * 2u;
     }
-    if (st.op != out_ptr + limit)
+    if (exact_known && st.op != out_ptr + limit)
         return gs_set_error(GS_ERR_INVALID, "decoded output length %zu != expected %zu",
                             (size_t)(st.op - out_ptr), limit);
     return GS_OK;
@@ -400,12 +538,14 @@ static int decode_slots_loop(const uint8_t *GS_RESTRICT slots,
                              const uint8_t *GS_RESTRICT raw_ids, size_t rank_count,
                              const gs_dict *GS_RESTRICT d,
                              const uint8_t *GS_RESTRICT tid_ptr, size_t num_tokens,
-                             uint8_t *GS_RESTRICT out_ptr, size_t limit) {
-    return decode_slots_scalar_loop(slots, raw_ids, rank_count, d, tid_ptr, num_tokens, out_ptr, limit);
+                             uint8_t *GS_RESTRICT out_ptr, size_t limit,
+                             int exact_known) {
+    return decode_slots_scalar_loop(slots, raw_ids, rank_count, d, tid_ptr, num_tokens, out_ptr, limit, exact_known);
 }
 
 GS_DECODE_ALIGN static int decode_le_into_slice(const gs_dict *d, const uint8_t *tid_ptr, size_t num_tokens,
-                                uint8_t *dst, size_t dst_cap, size_t expected_len) {
+                                uint8_t *dst, size_t dst_cap, size_t expected_len,
+                                int exact_known) {
     if (expected_len > GS_MAX_DECODE_BYTES)
         return gs_set_error(GS_ERR_INVALID, "decode expansion exceeds MAX_DECODE_BYTES");
     if (dst_cap < expected_len + GS_DECODE_HEADROOM)
@@ -416,8 +556,8 @@ GS_DECODE_ALIGN static int decode_le_into_slice(const gs_dict *d, const uint8_t 
         return GS_OK;
     }
     if (d->slot_table)
-        return decode_slots_loop(d->slot_table, NULL, 0, d, tid_ptr, num_tokens, dst, expected_len);
-    return decode_full_loop_checked(d, tid_ptr, num_tokens, dst, expected_len);
+        return decode_slots_loop(d->slot_table, NULL, 0, d, tid_ptr, num_tokens, dst, expected_len, exact_known);
+    return decode_full_loop_checked(d, tid_ptr, num_tokens, dst, expected_len, exact_known);
 }
 
 /* ---------------- public decode entry points ---------------- */
@@ -436,15 +576,26 @@ int gs_decode_u16_into(const gs_dict *d, const uint16_t *tokens, size_t n_tokens
     if (!tokens || !dst) return GS_ERR_INVALID;
 
     size_t exact;
+    int exact_known;
     if (expected_len > 0) {
         exact = (size_t)expected_len;
+        exact_known = 1;
     } else if (gs_is_passthrough(d)) {
         exact = n_tokens;
+        exact_known = 1;
+    } else if (dst_cap >= GS_DECODE_HEADROOM) {
+        /* Fused unknown-length decode: skip the separate length pass and
+         * decode directly against the destination capacity (capped at
+         * MAX_DECODE_BYTES).  The loop bounds-checks and validates tokens
+         * as it goes, so no precomputed length is needed. */
+        exact = dst_cap - GS_DECODE_HEADROOM;
+        if (exact > GS_MAX_DECODE_BYTES)
+            exact = GS_MAX_DECODE_BYTES;
+        exact_known = 0;
     } else {
-        int r = compute_decoded_len_u16(d, tokens, n_tokens, &exact);
-        if (r != GS_OK) return r;
+        return gs_set_error(GS_ERR_INVALID, "decode destination slice too small");
     }
-    if (exact > GS_MAX_DECODE_BYTES)
+    if (exact_known && exact > GS_MAX_DECODE_BYTES)
         return gs_set_error(GS_ERR_INVALID, "decode expansion exceeds MAX_DECODE_BYTES");
 
     if (gs_is_passthrough(d)) {
@@ -461,14 +612,14 @@ int gs_decode_u16_into(const gs_dict *d, const uint16_t *tokens, size_t n_tokens
     }
 
 #if GS_LITTLE_ENDIAN
-    return decode_le_into_slice(d, (const uint8_t *)tokens, n_tokens, dst, dst_cap, exact);
+    return decode_le_into_slice(d, (const uint8_t *)tokens, n_tokens, dst, dst_cap, exact, exact_known);
 #else
     if (dst_cap < exact + GS_DECODE_HEADROOM)
         return gs_set_error(GS_ERR_INVALID, "decode destination slice lacks tail headroom");
     uint8_t *tmp = (uint8_t *)malloc(n_tokens * 2u);
     if (!tmp) return GS_ERR_NOMEM;
     for (size_t i = 0; i < n_tokens; i++) gs_wr16(tmp + i * 2u, tokens[i]);
-    int r = decode_full_loop_checked(d, tmp, n_tokens, dst, exact);
+    int r = decode_full_loop_checked(d, tmp, n_tokens, dst, exact, exact_known);
     free(tmp);
     return r;
 #endif
@@ -560,7 +711,7 @@ int gs_decode_packed_into(const gs_dict *d, const uint8_t *packed, size_t packed
     }
     if (mode == 0x00) {
         if (blen & 1u) return gs_set_error(GS_ERR_INVALID, "full mode packed data has odd length");
-        return decode_le_into_slice(d, body, blen / 2u, dst, dst_cap, expected_len);
+        return decode_le_into_slice(d, body, blen / 2u, dst, dst_cap, expected_len, 1);
     }
     if (mode == 0x10) {
         if (blen & 1u) return gs_set_error(GS_ERR_INVALID, "ranked mode packed data has odd length");
@@ -569,7 +720,7 @@ int gs_decode_packed_into(const gs_dict *d, const uint8_t *packed, size_t packed
             const uint16_t *inv = gs_rank_inv_for(d->name ? d->name : "");
             uint8_t raw[GS_RANK_SLOT_MIN_TOKENS * 2u];
             for (size_t i = 0; i < n_tokens; i++) gs_wr16(raw + i * 2u, inv[gs_rd16(body + i * 2u)]);
-            return decode_le_into_slice(d, raw, n_tokens, dst, dst_cap, expected_len);
+            return decode_le_into_slice(d, raw, n_tokens, dst, dst_cap, expected_len, 1);
         }
         if (d->slot_table) {
             if (dst_cap < expected_len + GS_DECODE_HEADROOM)
@@ -577,7 +728,7 @@ int gs_decode_packed_into(const gs_dict *d, const uint8_t *packed, size_t packed
             const gs_rank_slots *rs = get_rank_slots(d);
             if (rs) {
                 return decode_slots_loop(rs->blob, rs->blob + rs->slot_bytes, rs->rank_count,
-                                         d, body, n_tokens, dst, expected_len);
+                                         d, body, n_tokens, dst, expected_len, 1);
             }
         }
         /* Large ranked stream without a slot table (or slot build failed):
@@ -640,7 +791,7 @@ int gs_decode_packed(const gs_dict *d, const uint8_t *packed, size_t packed_len,
         }
         uint8_t *buf = (uint8_t *)malloc(exact + GS_DECODE_HEADROOM);
         if (!buf) return GS_ERR_NOMEM;
-        int r = decode_le_into_slice(d, body, nt, buf, exact + GS_DECODE_HEADROOM, exact);
+        int r = decode_le_into_slice(d, body, nt, buf, exact + GS_DECODE_HEADROOM, exact, 1);
         if (r != GS_OK) { free(buf); return r; }
         *out = buf;
         *out_len = exact;
@@ -681,7 +832,7 @@ int gs_decode_packed(const gs_dict *d, const uint8_t *packed, size_t packed_len,
                 uint8_t *buf = (uint8_t *)malloc(exact + GS_DECODE_HEADROOM);
                 if (!buf) return GS_ERR_NOMEM;
                 int r = decode_slots_loop(rs->blob, rs->blob + rs->slot_bytes, rs->rank_count,
-                                          d, body, nt, buf, exact);
+                                          d, body, nt, buf, exact, 1);
                 if (r != GS_OK) { free(buf); return r; }
                 *out = buf;
                 *out_len = exact;
