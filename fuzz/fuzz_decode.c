@@ -59,6 +59,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 if (gs_decode_u16_into(d, toks, nt, into, decoded,
                                        (int64_t)decoded) == GS_OK)
                     abort();
+                uint8_t *lazy = (uint8_t *)malloc(decoded + GS_DECODE_HEADROOM);
+                if (lazy) {
+                    if (gs_decode_u16_into(d, toks, nt, lazy,
+                                           decoded + GS_DECODE_HEADROOM, -1) != GS_OK ||
+                        (decoded && memcmp(lazy, into, decoded) != 0))
+                        abort();
+                    free(lazy);
+                }
                 free(into);
             }
         }

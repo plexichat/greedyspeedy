@@ -170,6 +170,7 @@ jobs:
 
   benchmark:
     name: Benchmark (windows-latest)
+    needs: decode-ab
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7

@@ -7,6 +7,7 @@
  *
  * usage: gs_mbs <dict.gsdc> <input> <enc_iters> <dec_iters>
  * Set GS_AFF to a CPU mask (for example 0x1) to pin the process.
+ * Set GS_DECODE_UNKNOWN=1 to time u16 decode with expected_len = -1.
  */
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #  define _GNU_SOURCE
@@ -157,6 +158,11 @@ int main(int argc, char **argv) {
     if (gs_decode_packed_into(d, packed, plen, dst, il + 64, il) != GS_OK ||
         memcmp(dst, ib, il) != 0) {
         fprintf(stderr, "decode verify failed\n");
+        return 1;
+    }
+    if (gs_decode_u16_into(d, tok, nt, dst, il + 64, u16_expected) != GS_OK ||
+        memcmp(dst, ib, il) != 0) {
+        fprintf(stderr, "u16 decode verify failed\n");
         return 1;
     }
 

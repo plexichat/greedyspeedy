@@ -227,6 +227,8 @@ It never chooses bitpack or ranked; request those explicitly with `0x03` or
     installed-package consumer, and checks pkg-config.
   - A `benchmark` job on Windows builds `gs_mbs`, runs the 16-round benchmark
     over `bench/data/`, and uploads `benchmark.txt`.
+  - A `decode-ab` job on Windows compares current decode against the previous
+    decode baseline and uploads the paired A/B ratios.
   - An ASan/UBSan build on Ubuntu: unit tests with leak detection, the fuzz
     smoke target, and a short `fuzz_diff` run (`test_gs`, `fuzz-smoke`,
     `fuzz_diff`).
@@ -279,9 +281,10 @@ python3 bench/run_bench.py --runs 16 \
 ```
 
 The script sets `GS_AFF=0x1` by default, which pins the process to CPU 0 on
-Windows; `--affinity ""` disables pinning. On non-Windows systems core cycles
-are not available, so `Cycles/byte` prints `n/a` and `MB/s` uses the monotonic
-clock.
+Windows; `--affinity ""` disables pinning. Set `GS_DECODE_UNKNOWN=1` to time
+u16 decode with `expected_len = -1`; the CI A/B job uses that mode to check
+the fused unknown-length path. On non-Windows systems core cycles are not
+available, so `Cycles/byte` prints `n/a` and `MB/s` uses the monotonic clock.
 
 Inputs in `bench/data/`: `enwik` = 300,000 B text, `code` = 886,879 B source
 sample, `he` = 148,935 B, `ar` = 426,800 B, `req` = 674 B request text.
