@@ -184,16 +184,16 @@ jobs:
         shell: bash
         run: |
           python bench/run_bench.py --runs 16 --bin build-bench/Release/gs_mbs.exe \
-            --case code16 bench/data/code16.gsdc bench/data/enwik300k.bin 100 400 \
-            --case code16 bench/data/code16.gsdc bench/data/code_sample.txt 40 150 \
-            --case code16 bench/data/code16.gsdc bench/data/he.txt 200 600 \
-            --case code16 bench/data/code16.gsdc bench/data/ar.txt 100 400 \
-            --case code16 bench/data/code16.gsdc bench/data/req.bin 8000 40000 \
-            --case code32 bench/data/code32.gsdc bench/data/enwik300k.bin 100 400 \
-            --case code32 bench/data/code32.gsdc bench/data/code_sample.txt 40 150 \
-            --case code32 bench/data/code32.gsdc bench/data/he.txt 200 600 \
-            --case code32 bench/data/code32.gsdc bench/data/ar.txt 100 400 \
-            --case code32 bench/data/code32.gsdc bench/data/req.bin 8000 40000 > benchmark.txt
+            --case code16-enwik bench/data/code16.gsdc bench/data/enwik300k.bin 100 400 \
+            --case code16-code bench/data/code16.gsdc bench/data/code_sample.txt 40 150 \
+            --case code16-he bench/data/code16.gsdc bench/data/he.txt 200 600 \
+            --case code16-ar bench/data/code16.gsdc bench/data/ar.txt 100 400 \
+            --case code16-req bench/data/code16.gsdc bench/data/req.bin 8000 40000 \
+            --case code32-enwik bench/data/code32.gsdc bench/data/enwik300k.bin 100 400 \
+            --case code32-code bench/data/code32.gsdc bench/data/code_sample.txt 40 150 \
+            --case code32-he bench/data/code32.gsdc bench/data/he.txt 200 600 \
+            --case code32-ar bench/data/code32.gsdc bench/data/ar.txt 100 400 \
+            --case code32-req bench/data/code32.gsdc bench/data/req.bin 8000 40000 > benchmark.txt
           cat benchmark.txt
       - name: Record CPU model
         shell: pwsh
@@ -215,7 +215,8 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add README.md
           git commit -m "Refresh benchmark tables from CI [skip ci]"
-          git push
+          git pull --rebase origin main
+          git push origin HEAD:main
 
   decode-ab:
     name: Decode A/B check (windows-latest)

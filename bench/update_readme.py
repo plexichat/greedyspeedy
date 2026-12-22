@@ -19,10 +19,11 @@ ROWS = [
     ("code32", "ar"),
     ("code32", "req"),
 ]
+LABELS = ["%s-%s" % row for row in ROWS]
 
 
 def parse_benchmark(text):
-    rows = []
+    rows = {}
     cpu_model = ""
     for line in text.splitlines():
         line = line.strip()
@@ -30,11 +31,17 @@ def parse_benchmark(text):
             cpu_model = line.split("=", 1)[1].strip()
             continue
         if "enc_cpb=" in line and "pk_cpb=" in line and "in_cpb=" in line:
-            row = dict(TOKEN_RE.findall(line))
+            parts = line.split()
+            label = parts[0]
+            if label not in LABELS:
+                raise RuntimeError("unexpected benchmark label: %s" % label)
+            if label in rows:
+                raise RuntimeError("duplicate benchmark label: %s" % label)
+            row = dict(TOKEN_RE.findall(" ".join(parts[1:])))
             for key in ("enc_cpb", "enc_mbs", "pk_cpb", "pk_mbs", "in_cpb", "in_mbs"):
                 if key not in row:
                     raise RuntimeError("missing %s in benchmark output" % key)
-            rows.append(row)
+            rows[label] = row
     return rows, cpu_model
 
 
@@ -59,8 +66,9 @@ def main():
 
     text = Path(args.benchmark).read_text(encoding="utf-8-sig")
     rows, cpu_model = parse_benchmark(text)
-    if len(rows) != len(ROWS):
-        raise RuntimeError("expected %d benchmark rows, found %d" % (len(ROWS), len(rows)))
+    missing = [label for label in LABELS if label not in rows]
+    if missing:
+        raise RuntimeError("missing benchmark rows: %s" % ", ".join(missing))
     if not cpu_model:
         raise RuntimeError("missing cpu_model line in benchmark output")
 
@@ -68,10 +76,12 @@ def main():
     original = readme_path.read_text(encoding="utf-8")
     newline = "\r\n" if "\r\n" in original else "\n"
     readme = original.replace("\r\n", "\n")
-    readme = re.sub(
+    readme, cpu_count = re.subn(
         r"(GitHub Actions on `windows-latest` \()[^)]*(\))",
         lambda m: m.group(1) + cpu_model + m.group(2),
         readme, count=1)
+    if cpu_count != 1:
+        raise RuntimeError("missing runner CPU model sentence in README")
 
     start_encode = readme.index("### Greedy encode")
     start_decode = readme.index("### Detokenisation (auto pack mode)")
@@ -79,7 +89,8 @@ def main():
     encode = readme[start_encode:start_decode]
     decode = readme[start_decode:end_decode]
 
-    for (dict_label, input_label), row in zip(ROWS, rows):
+    for dict_label, input_label in ROWS:
+        row = rows["%s-%s" % (dict_label, input_label)]
         encode = replace_row(
             encode, dict_label, input_label,
             ["%.3f" % float(row["enc_cpb"]), fmt_gbps(row["enc_mbs"])])

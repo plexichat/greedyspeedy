@@ -230,8 +230,8 @@ It never chooses bitpack or ranked; request those explicitly with `0x03` or
     the README benchmark tables and runner CPU model.
   - A `decode-ab` job on Windows compares current decode against the previous
     decode baseline and uploads the paired A/B ratios. It fails if the known
-    median ratio is above 1.02, the unknown median is above 0.50, or the worst
-    unknown case is above 0.60.
+    median ratio is above 1.02, the unknown median is above 0.50, the worst
+    unknown case is above 0.60, or the worst non-req known case is above 1.12.
   - An ASan/UBSan build on Ubuntu: unit tests with leak detection, the fuzz
     smoke target, and a short `fuzz_diff` run (`test_gs`, `fuzz-smoke`,
     `fuzz_diff`).
@@ -384,9 +384,9 @@ distinct requests give. Use many different chunks (`gs_bench_chunks`).
   SHA-256, Unicode tables, and embedded rank tables.
 - `tools/gs_cli.c` - command-line utility.
 - `bench/gs_bench.c` - portable encode benchmark (`gs_bench <dict> <input> <iters> [strategy lookahead beam]`).
-- `bench/gs_mbs.c`, `bench/run_bench.py`, `bench/data/` - single-core
-  cycles/byte and throughput harness, benchmark inputs, and dictionaries used for
-  the tables above.
+- `bench/gs_mbs.c`, `bench/run_bench.py`, `bench/update_readme.py`, `bench/data/`
+  - single-core cycles/byte and throughput harness, README refresh tool,
+  benchmark inputs, and dictionaries used for the tables above.
 - `bench/gs_bench_chunks.c` - encode benchmark over many distinct chunks
   (`make tools`).
 - `fuzz/` - libFuzzer targets (`fuzz_dict.c`, `fuzz_pack.c`, `fuzz_decode.c`),
