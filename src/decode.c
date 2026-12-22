@@ -56,26 +56,6 @@ static const gs_rank_slots *get_rank_slots(const gs_dict *d) {
     return rs;
 }
 
-static void prefetch_dict_tables(const gs_dict *d) {
-#if GS_ARCH_X86_64
-    size_t dn = d->vocab_size < 4096u ? d->vocab_size : 4096u;
-    for (size_t i = 0; i < dn; i += 512u) {
-        _mm_prefetch((const char *)(d->descs + i), _MM_HINT_T0);
-    }
-    size_t dl = d->data_len < 8192u ? d->data_len : 8192u;
-    for (size_t i = 0; i < dl; i += 512u) {
-        _mm_prefetch((const char *)(d->data + i), _MM_HINT_T0);
-    }
-#elif defined(__GNUC__) || defined(__clang__)
-    size_t dn = d->vocab_size < 4096u ? d->vocab_size : 4096u;
-    for (size_t i = 0; i < dn; i += 512u) __builtin_prefetch(d->descs + i, 0, 3);
-    size_t dl = d->data_len < 8192u ? d->data_len : 8192u;
-    for (size_t i = 0; i < dl; i += 512u) __builtin_prefetch(d->data + i, 0, 3);
-#else
-    (void)d;
-#endif
-}
-
 /* ---------------- SIMD passthrough byte extraction ---------------- */
 
 #if GS_ARCH_X86_64
@@ -330,7 +310,7 @@ static GS_NOINLINE void decode_slots_fast(const uint8_t *GS_RESTRICT slots,
     const uint8_t *tend = st->tend;
     uint8_t *op = st->op;
     const uint8_t *oend = st->oend;
-    while (tp + 8u <= tend) {
+    for (size_t b = (size_t)(tend - tp) >> 3; b; b--, tp += 8u) {
         uint32_t w0 = gs_rd32(tp), w1 = gs_rd32(tp + 4u);
         size_t id0 = (uint16_t)w0, id1 = w0 >> 16;
         size_t id2 = (uint16_t)w1, id3 = w1 >> 16;
@@ -354,7 +334,6 @@ static GS_NOINLINE void decode_slots_fast(const uint8_t *GS_RESTRICT slots,
             gs_wr64(p2, q2);
             gs_wr64(p3, q3);
             op = p0 + sum;
-            tp += 8u;
             continue;
         }
         if (lens_or <= 15u && op + sum <= oend) {
@@ -374,7 +353,6 @@ static GS_NOINLINE void decode_slots_fast(const uint8_t *GS_RESTRICT slots,
                 }
             }
             op = p;
-            tp += 8u;
             continue;
         }
         break;
@@ -480,7 +458,6 @@ int gs_decode_u16_into(const gs_dict *d, const uint16_t *tokens, size_t n_tokens
         return GS_OK;
     }
 
-    prefetch_dict_tables(d);
 #if GS_LITTLE_ENDIAN
     return decode_le_into_slice(d, (const uint8_t *)tokens, n_tokens, dst, dst_cap, exact);
 #else
@@ -581,7 +558,6 @@ int gs_decode_packed_into(const gs_dict *d, const uint8_t *packed, size_t packed
     }
     if (mode == 0x00) {
         if (blen & 1u) return gs_set_error(GS_ERR_INVALID, "full mode packed data has odd length");
-        prefetch_dict_tables(d);
         return decode_le_into_slice(d, body, blen / 2u, dst, dst_cap, expected_len);
     }
     if (mode == 0x10) {
@@ -591,7 +567,6 @@ int gs_decode_packed_into(const gs_dict *d, const uint8_t *packed, size_t packed
             const uint16_t *inv = gs_rank_inv_for(d->name ? d->name : "");
             uint8_t raw[GS_RANK_SLOT_MIN_TOKENS * 2u];
             for (size_t i = 0; i < n_tokens; i++) gs_wr16(raw + i * 2u, inv[gs_rd16(body + i * 2u)]);
-            prefetch_dict_tables(d);
             return decode_le_into_slice(d, raw, n_tokens, dst, dst_cap, expected_len);
         }
         if (d->slot_table) {
@@ -599,7 +574,6 @@ int gs_decode_packed_into(const gs_dict *d, const uint8_t *packed, size_t packed
                 return gs_set_error(GS_ERR_INVALID, "decode destination slice lacks tail headroom");
             const gs_rank_slots *rs = get_rank_slots(d);
             if (rs) {
-                prefetch_dict_tables(d);
                 return decode_slots_loop(rs->blob, rs->blob + rs->slot_bytes, rs->rank_count,
                                          d, body, n_tokens, dst, expected_len);
             }
@@ -664,7 +638,6 @@ int gs_decode_packed(const gs_dict *d, const uint8_t *packed, size_t packed_len,
         }
         uint8_t *buf = (uint8_t *)malloc(exact + GS_DECODE_HEADROOM);
         if (!buf) return GS_ERR_NOMEM;
-        prefetch_dict_tables(d);
         int r = decode_le_into_slice(d, body, nt, buf, exact + GS_DECODE_HEADROOM, exact);
         if (r != GS_OK) { free(buf); return r; }
         *out = buf;
@@ -705,7 +678,6 @@ int gs_decode_packed(const gs_dict *d, const uint8_t *packed, size_t packed_len,
                 }
                 uint8_t *buf = (uint8_t *)malloc(exact + GS_DECODE_HEADROOM);
                 if (!buf) return GS_ERR_NOMEM;
-                prefetch_dict_tables(d);
                 int r = decode_slots_loop(rs->blob, rs->blob + rs->slot_bytes, rs->rank_count,
                                           d, body, nt, buf, exact);
                 if (r != GS_OK) { free(buf); return r; }
