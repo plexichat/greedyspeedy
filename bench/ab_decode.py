@@ -7,8 +7,8 @@ reports median current/baseline cycles-per-byte ratios.  A ratio below 1 means
 the current build is faster.  The unknown-length pass runs the u16 decode with
 expected_len = -1, which exercises the fused decode path.  The check fails if
 the known median ratio exceeds 1.02, the unknown median ratio exceeds 0.50,
-the worst unknown case ratio exceeds 0.60, or the worst non-req known case
-ratio exceeds 1.12.
+the worst unknown case ratio exceeds 0.60, or the worst known case ratio
+exceeds 1.12.
 """
 import argparse
 import io
@@ -157,14 +157,13 @@ def main():
         known_overall = statistics.median(known_all)
         unknown_overall = statistics.median(unknown_all)
         unknown_case_max = max(row[3] for row in rows)
-        known_case_max = max(max(row[1], row[2]) for row in rows
-                             if not row[0].endswith("-req"))
+        known_case_max = max(max(row[1], row[2]) for row in rows)
         print("known median current/baseline ratio: %.3f (lower is faster)" %
               known_overall, flush=True)
         print("unknown-length median current/baseline ratio: %.3f (lower is faster)" %
               unknown_overall, flush=True)
         print("worst unknown-length case ratio: %.3f" % unknown_case_max, flush=True)
-        print("worst non-req known case ratio: %.3f" % known_case_max, flush=True)
+        print("worst known case ratio: %.3f" % known_case_max, flush=True)
         if args.output:
             text = "\n".join(
                 "%-13s pk_ratio=%.4f in_ratio=%.4f unknown_ratio=%.4f" % row
@@ -187,7 +186,7 @@ def main():
                   (unknown_case_max, args.max_unknown_case_ratio), file=sys.stderr)
             failed = True
         if known_case_max > args.max_known_case_ratio:
-            print("decode A/B check failed: worst non-req known case %.3f > %.3f" %
+            print("decode A/B check failed: worst known case %.3f > %.3f" %
                   (known_case_max, args.max_known_case_ratio), file=sys.stderr)
             failed = True
         return 1 if failed else 0

@@ -40,6 +40,8 @@ add_executable(gs_cli tools/gs_cli.c)
 target_link_libraries(gs_cli PRIVATE greedyspeedy)
 add_executable(gs_mbs bench/gs_mbs.c)
 target_link_libraries(gs_mbs PRIVATE greedyspeedy)
+add_executable(gs_mt bench/gs_mt.c)
+target_link_libraries(gs_mt PRIVATE greedyspeedy)
 add_executable(gs_bench bench/gs_bench.c)
 target_link_libraries(gs_bench PRIVATE greedyspeedy)
 
@@ -71,7 +73,7 @@ if(GS_BUILD_FUZZERS)
   endforeach()
 endif()
 
-install(TARGETS greedyspeedy gs_cli gs_mbs
+install(TARGETS greedyspeedy gs_cli gs_mbs gs_mt
   EXPORT greedyspeedyTargets
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}

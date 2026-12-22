@@ -12,7 +12,7 @@ FUZZ_SMOKE = fuzz_dict_smoke$(EXE) fuzz_pack_smoke$(EXE) fuzz_decode_smoke$(EXE)
 FUZZ_PACK_SEEDS = fuzz/seeds/pack_auto.bin fuzz/seeds/pack_full.bin \
 	fuzz/seeds/pack_delta.bin fuzz/seeds/pack_bitpack.bin fuzz/seeds/pack_ranked.bin
 
-all: gs_cli$(EXE) test_gs$(EXE) gs_bench$(EXE) gs_mbs$(EXE)
+all: gs_cli$(EXE) test_gs$(EXE) gs_bench$(EXE) gs_mbs$(EXE) gs_mt$(EXE)
 
 # developer tools (not built by default): make tools
 tools: fuzz_diff$(EXE) gs_bench_chunks$(EXE)
@@ -37,6 +37,9 @@ gs_bench$(EXE): bench/gs_bench.c libgreedyspeedy.a
 gs_mbs$(EXE): bench/gs_mbs.c libgreedyspeedy.a
 	$(CC) $(CFLAGS) bench/gs_mbs.c libgreedyspeedy.a -o $@ $(LDFLAGS)
 
+gs_mt$(EXE): bench/gs_mt.c libgreedyspeedy.a
+	$(CC) $(CFLAGS) bench/gs_mt.c libgreedyspeedy.a -o $@ $(LDFLAGS)
+
 fuzz_diff$(EXE): tests/fuzz_diff.c libgreedyspeedy.a
 	$(CC) $(CFLAGS) tests/fuzz_diff.c libgreedyspeedy.a -o fuzz_diff$(EXE) $(LDFLAGS)
 
@@ -60,9 +63,9 @@ fuzz-smoke: $(FUZZ_SMOKE)
 test: test_gs$(EXE)
 	./test_gs$(EXE)
 
-bench: gs_bench$(EXE) gs_mbs$(EXE)
+bench: gs_bench$(EXE) gs_mbs$(EXE) gs_mt$(EXE)
 
 clean:
-	rm -f $(OBJ) libgreedyspeedy.a gs_cli gs_cli.exe test_gs test_gs.exe gs_bench gs_bench.exe gs_mbs gs_mbs.exe $(FUZZ_SMOKE) fuzz_diff fuzz_diff.exe gs_bench_chunks gs_bench_chunks.exe
+	rm -f $(OBJ) libgreedyspeedy.a gs_cli gs_cli.exe test_gs test_gs.exe gs_bench gs_bench.exe gs_mbs gs_mbs.exe gs_mt gs_mt.exe $(FUZZ_SMOKE) fuzz_diff fuzz_diff.exe gs_bench_chunks gs_bench_chunks.exe
 
 .PHONY: all tools test bench fuzz-smoke clean
