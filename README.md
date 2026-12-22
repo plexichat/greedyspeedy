@@ -291,16 +291,16 @@ Dictionaries: 16k and 32k BPE code vocabularies in `bench/data/`.
 
 | Dict | Input | Cycles/byte | MB/s |
 |---|---:|---:|---:|
-| code16 | enwik | 3.004 | 861.7 |
-| code16 | code | 2.673 | 968.4 |
-| code16 | he | 2.457 | 1054.8 |
-| code16 | ar | 2.568 | 1007.7 |
-| code16 | req | 2.659 | 973.9 |
-| code32 | enwik | 3.142 | 824.6 |
-| code32 | code | 2.636 | 982.9 |
-| code32 | he | 2.451 | 1056.6 |
-| code32 | ar | 2.517 | 1028.0 |
-| code32 | req | 2.738 | 948.3 |
+| code16 | enwik | 2.878 | 899.3 |
+| code16 | code | 2.565 | 1009.1 |
+| code16 | he | 2.344 | 1104.7 |
+| code16 | ar | 2.455 | 1054.4 |
+| code16 | req | 2.491 | 1042.2 |
+| code32 | enwik | 3.006 | 861.5 |
+| code32 | code | 2.587 | 1001.7 |
+| code32 | he | 2.358 | 1097.3 |
+| code32 | ar | 2.460 | 1052.3 |
+| code32 | req | 2.572 | 1009.1 |
 
 ### Detokenisation (auto pack mode)
 
@@ -309,16 +309,16 @@ tokens with `gs_decode_u16_into`. Both are zero-allocation APIs.
 
 | Dict | Input | Pack cycles/byte | Pack MB/s | u16 cycles/byte | u16 MB/s |
 |---|---:|---:|---:|---:|---:|
-| code16 | enwik | 0.380 | 6809.7 | 0.380 | 6821.4 |
-| code16 | code | 0.615 | 4213.4 | 0.610 | 4242.1 |
-| code16 | he | 0.666 | 3886.8 | 0.662 | 3912.3 |
-| code16 | ar | 0.638 | 4060.5 | 0.634 | 4082.6 |
-| code16 | req | 0.438 | 5930.6 | 0.435 | 5972.1 |
-| code32 | enwik | 0.419 | 6180.5 | 0.415 | 6242.9 |
-| code32 | code | 0.521 | 4967.1 | 0.517 | 5006.0 |
-| code32 | he | 0.494 | 5240.4 | 0.494 | 5231.8 |
-| code32 | ar | 0.470 | 5507.3 | 0.471 | 5493.6 |
-| code32 | req | 0.417 | 6231.1 | 0.414 | 6272.0 |
+| code16 | enwik | 0.365 | 7100.3 | 0.368 | 7046.9 |
+| code16 | code | 0.584 | 4436.2 | 0.587 | 4411.8 |
+| code16 | he | 0.640 | 4050.0 | 0.637 | 4062.2 |
+| code16 | ar | 0.612 | 4232.0 | 0.614 | 4218.0 |
+| code16 | req | 0.410 | 6329.8 | 0.408 | 6360.3 |
+| code32 | enwik | 0.406 | 6386.0 | 0.402 | 6439.6 |
+| code32 | code | 0.511 | 5059.4 | 0.508 | 5101.1 |
+| code32 | he | 0.477 | 5427.9 | 0.475 | 5443.5 |
+| code32 | ar | 0.462 | 5600.3 | 0.458 | 5643.5 |
+| code32 | req | 0.395 | 6565.4 | 0.389 | 6669.3 |
 
 The decode table uses the zero-allocation APIs (`gs_decode_packed_into`,
 `gs_decode_u16_into`). The allocation-returning wrappers (`gs_decode_tokens`,
