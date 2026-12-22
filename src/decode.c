@@ -278,8 +278,8 @@ static GS_NOINLINE int decode_slots_tail(const uint8_t *GS_RESTRICT slots,
             }
             uint64_t q = gs_rd64(slots + (size_t)id * GS_SLOT_BYTES);
             uint64_t h = gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)id * GS_SLOT_BYTES);
-            gs_wr64(out_ptr + pos, (q & 0x00FFFFFFFFFFFFFFULL) | ((h & 0xFFu) << 56));
-            if (len > 8u) gs_wr64(out_ptr + pos + 8u, h >> 8);
+            gs_wr64(out_ptr + pos, q);
+            gs_wr64(out_ptr + pos + 7u, h);
             pos += len;
             i++;
             continue;
@@ -342,15 +342,12 @@ static GS_NOINLINE void decode_slots_fast(const uint8_t *GS_RESTRICT slots,
                 size_t id = gs_rd16(tp + k * 2u);
                 uint64_t q = gs_rd64(slots + id * GS_SLOT_BYTES);
                 size_t l = (size_t)(q >> 56);
-                if (GS_LIKELY(l <= 7u)) {
-                    gs_wr64(p, q);
-                    p += l;
-                } else {
+                gs_wr64(p, q);
+                if (GS_UNLIKELY(l > 7u)) {
                     uint64_t h = gs_rd64(hi + id * GS_SLOT_BYTES);
-                    gs_wr64(p, (q & 0x00FFFFFFFFFFFFFFULL) | ((h & 0xFFu) << 56));
-                    if (l > 8u) gs_wr64(p + 8u, h >> 8);
-                    p += l;
+                    gs_wr64(p + 7u, h);
                 }
+                p += l;
             }
             op = p;
             continue;
