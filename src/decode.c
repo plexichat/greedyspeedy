@@ -369,6 +369,17 @@ typedef struct {
     const uint8_t *oend;
 } decode_slots_state;
 
+GS_ALWAYS_INLINE uint8_t *decode_store_slot(uint8_t *p, uint64_t q,
+                                                   const uint8_t *GS_RESTRICT slots,
+                                                   const uint8_t *tid_at) {
+    gs_wr64(p, q);
+    size_t l = (size_t)(q >> 56);
+    if (GS_UNLIKELY(l > 7u))
+        gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF +
+                                 (size_t)gs_rd16(tid_at) * GS_SLOT_BYTES));
+    return p + l;
+}
+
 /* Leaf batch loop: no calls, so both bounds and the slot pointers stay in
  * registers.  Two loop versions are provided and selected per call by the
  * average token length (decoded length / token count), which correlates
@@ -410,26 +421,10 @@ GS_DECODE_ALIGN static GS_NOINLINE void decode_slots_fast_long(const uint8_t *GS
         if (GS_UNLIKELY(lens_or > 15u))
             break;
         uint8_t *p = op;
-        gs_wr64(p, q0);
-        size_t l0 = (size_t)(q0 >> 56);
-        if (GS_UNLIKELY(l0 > 7u))
-            gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp) * GS_SLOT_BYTES));
-        p += l0;
-        gs_wr64(p, q1);
-        size_t l1 = (size_t)(q1 >> 56);
-        if (GS_UNLIKELY(l1 > 7u))
-            gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp + 2u) * GS_SLOT_BYTES));
-        p += l1;
-        gs_wr64(p, q2);
-        size_t l2 = (size_t)(q2 >> 56);
-        if (GS_UNLIKELY(l2 > 7u))
-            gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp + 4u) * GS_SLOT_BYTES));
-        p += l2;
-        gs_wr64(p, q3);
-        size_t l3 = (size_t)(q3 >> 56);
-        if (GS_UNLIKELY(l3 > 7u))
-            gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp + 6u) * GS_SLOT_BYTES));
-        op = p + l3;
+        p = decode_store_slot(p, q0, slots, tp);
+        p = decode_store_slot(p, q1, slots, tp + 2u);
+        p = decode_store_slot(p, q2, slots, tp + 4u);
+        op = decode_store_slot(p, q3, slots, tp + 6u);
     }
     st->tp = tp;
     st->op = op;
@@ -466,26 +461,10 @@ GS_DECODE_ALIGN static GS_NOINLINE void decode_slots_fast_short(const uint8_t *G
         }
         if (lens_or <= 15u && (uintptr_t)op <= safe60) {
             uint8_t *p = op;
-            gs_wr64(p, q0);
-            size_t l0 = (size_t)(q0 >> 56);
-            if (GS_UNLIKELY(l0 > 7u))
-                gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp) * GS_SLOT_BYTES));
-            p += l0;
-            gs_wr64(p, q1);
-            size_t l1 = (size_t)(q1 >> 56);
-            if (GS_UNLIKELY(l1 > 7u))
-                gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp + 2u) * GS_SLOT_BYTES));
-            p += l1;
-            gs_wr64(p, q2);
-            size_t l2 = (size_t)(q2 >> 56);
-            if (GS_UNLIKELY(l2 > 7u))
-                gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp + 4u) * GS_SLOT_BYTES));
-            p += l2;
-            gs_wr64(p, q3);
-            size_t l3 = (size_t)(q3 >> 56);
-            if (GS_UNLIKELY(l3 > 7u))
-                gs_wr64(p + 7u, gs_rd64(slots + GS_SLOT_HI_OFF + (size_t)gs_rd16(tp + 6u) * GS_SLOT_BYTES));
-            op = p + l3;
+            p = decode_store_slot(p, q0, slots, tp);
+            p = decode_store_slot(p, q1, slots, tp + 2u);
+            p = decode_store_slot(p, q2, slots, tp + 4u);
+            op = decode_store_slot(p, q3, slots, tp + 6u);
             continue;
         }
         break;

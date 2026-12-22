@@ -192,8 +192,29 @@ jobs:
             --case code32 bench/data/code32.gsdc bench/data/ar.txt 100 400 \
             --case code32 bench/data/code32.gsdc bench/data/req.bin 8000 40000 > benchmark.txt
           cat benchmark.txt
+      - name: Record CPU model
+        shell: pwsh
+        run: |
+          $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name).Trim()
+          Add-Content -Path benchmark.txt -Value "cpu_model=$cpu"
       - name: Upload benchmark results
         uses: actions/upload-artifact@v4
         with:
           name: benchmark-results
           path: benchmark.txt
+
+  decode-ab:
+    name: Decode A/B check (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Run paired decode A/B check
+        shell: bash
+        run: python bench/ab_decode.py --base-ref 5c6227ad38618938112e06ead9d0cf16a1f37335 --rounds 3 --output ab-decode.txt
+      - name: Upload A/B results
+        uses: actions/upload-artifact@v4
+        with:
+          name: decode-ab-results
+          path: ab-decode.txt
